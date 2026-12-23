@@ -1,0 +1,4 @@
+The token in the Secret "{{ include "manageit.secretName" . }}" has full access to your account.
+Limit who can read Secrets in the namespace {{ .Release.Namespace }}.
+
+Every node's kubelet must run with --cloud-provider=external.

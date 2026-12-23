@@ -1,0 +1,19 @@
+# Build from the repository root:
+#   docker build -f build/Dockerfile.ccm --build-context cloudgo=../manageit-cloud-go .
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+WORKDIR /src/manageit-kubernetes
+COPY --from=cloudgo . /src/manageit-cloud-go
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags "-s -w -X main.version=$VERSION" \
+    -o /out/manageit-cloud-controller-manager ./cmd/manageit-cloud-controller-manager
+
+FROM gcr.io/distroless/static-debian13:nonroot
+COPY --from=build /out/manageit-cloud-controller-manager /manageit-cloud-controller-manager
+USER 65532:65532
+ENTRYPOINT ["/manageit-cloud-controller-manager"]

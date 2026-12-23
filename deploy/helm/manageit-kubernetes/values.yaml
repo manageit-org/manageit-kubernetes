@@ -1,0 +1,66 @@
+# Access to the API, kept in a Secret. A token has full access to the account,
+# so whoever can read that Secret controls the account.
+token: ""
+projectId: ""
+# Use a Secret you made yourself (keys "token" and "project") instead.
+existingSecret: ""
+# Leave empty for the public API. It ends in /api/v1.
+apiUrl: ""
+
+# Goes into load balancer names. Give every cluster in a project its own.
+clusterName: kubernetes
+
+imagePullSecrets: []
+images:
+  ccm:
+    repository: ghcr.io/manageit-org/manageit-cloud-controller-manager
+    tag: ""
+  csi:
+    repository: ghcr.io/manageit-org/manageit-csi
+    tag: ""
+  provisioner: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1
+  attacher: registry.k8s.io/sig-storage/csi-attacher:v4.13.1
+  resizer: registry.k8s.io/sig-storage/csi-resizer:v2.3.1
+  snapshotter: registry.k8s.io/sig-storage/csi-snapshotter:v8.7.1
+  registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1
+  livenessProbe: registry.k8s.io/sig-storage/livenessprobe:v2.20.1
+
+# The account has one request limit for all its tools. Each of the two
+# processes that talk to the API keeps below this.
+requestsPerMinute: 40
+
+ccm:
+  enabled: true
+  # Load balancer plan of Services that name none. Empty takes the cheapest.
+  defaultPlan: ""
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  resources:
+    requests: {cpu: 20m, memory: 64Mi}
+  extraArgs: []
+
+csi:
+  enabled: true
+  kubeletDir: /var/lib/kubelet
+  # Disks a node takes besides its system disk. A virtual machine has a limited
+  # number of places for them.
+  maxVolumesPerNode: 20
+  controller:
+    nodeSelector: {}
+    resources: {}
+  node:
+    resources: {}
+
+storageClass:
+  create: true
+  name: manageit-ssd
+  default: true
+  type: ssd
+  fsType: ext4
+  reclaimPolicy: Delete
+
+# Needs the snapshot CRDs and the snapshot controller, which the cluster does not
+# have unless you installed them.
+snapshots:
+  enabled: false
+  className: manageit

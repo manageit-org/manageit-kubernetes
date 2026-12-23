@@ -1,0 +1,160 @@
+{{- if .Values.ccm.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: manageit-cloud-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manageit-cloud-controller-manager
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch, update]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch, update, patch, delete]
+  - apiGroups: [""]
+    resources: [nodes/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [""]
+    resources: [services/status]
+    verbs: [update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: manageit-cloud-controller-manager
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: manageit-cloud-controller-manager
+subjects:
+  - kind: ServiceAccount
+    name: manageit-cloud-controller-manager
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manageit-cloud-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: manageit-cloud-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manageit-cloud-controller-manager
+subjects:
+  - kind: ServiceAccount
+    name: manageit-cloud-controller-manager
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: manageit-cloud-controller-manager-authentication
+  namespace: kube-system
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: manageit-cloud-controller-manager
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: manageit-cloud-controller-manager
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # It listens on the host's network, so two cannot share a node.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: manageit-cloud-controller-manager
+  template:
+    metadata:
+      labels:
+        app: manageit-cloud-controller-manager
+    spec:
+      serviceAccountName: manageit-cloud-controller-manager
+      priorityClassName: system-cluster-critical
+      # It has to start before the nodes and the pod network are ready.
+      hostNetwork: true
+      dnsPolicy: Default
+      nodeSelector: {{- toYaml .Values.ccm.nodeSelector | nindent 8 }}
+      tolerations:
+        - key: node.cloudprovider.kubernetes.io/uninitialized
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloud-controller-manager
+          image: "{{ .Values.images.ccm.repository }}:{{ .Values.images.ccm.tag | default .Chart.AppVersion }}"
+          args:
+            - --cloud-provider=manageit
+            - --cluster-name={{ .Values.clusterName }}
+            - --leader-elect=true
+            - --leader-elect-resource-namespace={{ .Release.Namespace }}
+            - --concurrent-service-syncs=5
+            - --configure-cloud-routes=false
+            {{- with .Values.ccm.defaultPlan }}
+            - --manageit-default-plan={{ . }}
+            {{- end }}
+            {{- with .Values.ccm.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env: {{- include "manageit.apiEnv" . | nindent 12 }}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 10258, scheme: HTTPS}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          # The server writes its own serving certificate here.
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+          resources: {{- toYaml .Values.ccm.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

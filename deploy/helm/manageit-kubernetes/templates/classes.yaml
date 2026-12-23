@@ -1,0 +1,28 @@
+{{- if and .Values.csi.enabled .Values.storageClass.create }}
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ .Values.storageClass.name }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+  annotations:
+    storageclass.kubernetes.io/is-default-class: {{ .Values.storageClass.default | quote }}
+provisioner: csi.manageit.dev
+parameters:
+  type: {{ .Values.storageClass.type | quote }}
+  csi.storage.k8s.io/fstype: {{ .Values.storageClass.fsType | quote }}
+reclaimPolicy: {{ .Values.storageClass.reclaimPolicy }}
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+{{- end }}
+{{- if and .Values.csi.enabled .Values.snapshots.enabled }}
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: {{ .Values.snapshots.className }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: csi.manageit.dev
+deletionPolicy: Delete
+{{- end }}

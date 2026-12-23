@@ -1,0 +1,6 @@
+apiVersion: v2
+name: manageit-kubernetes
+description: Cloud controller manager and CSI driver for Kubernetes clusters on ManageIT Cloud
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

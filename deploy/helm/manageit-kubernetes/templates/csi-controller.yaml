@@ -1,0 +1,214 @@
+{{- if .Values.csi.enabled }}
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.manageit.dev
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: File
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: manageit-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manageit-csi-controller
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, list, watch, update]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [list, watch, create, update, patch]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, csinodes, volumeattributesclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [storage.k8s.io]
+    resources: [volumeattachments/status]
+    verbs: [patch]
+  {{- if .Values.snapshots.enabled }}
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get, list, watch, update]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshotcontents/status]
+    verbs: [update, patch]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: manageit-csi-controller
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: manageit-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: manageit-csi-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: manageit-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: manageit-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: manageit-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: manageit-csi-controller
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: manageit-csi-controller
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "manageit.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: manageit-csi-controller
+  template:
+    metadata:
+      labels:
+        app: manageit-csi-controller
+    spec:
+      serviceAccountName: manageit-csi-controller
+      priorityClassName: system-cluster-critical
+      {{- with .Values.csi.controller.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: csi
+          image: "{{ .Values.images.csi.repository }}:{{ .Values.images.csi.tag | default .Chart.AppVersion }}"
+          args:
+            - --mode=controller
+            - --endpoint=unix:///csi/csi.sock
+          env: {{- include "manageit.apiEnv" . | nindent 12 }}
+          ports:
+            - {name: healthz, containerPort: 9808}
+          livenessProbe:
+            httpGet: {path: /healthz, port: healthz}
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+          resources: {{- toYaml .Values.csi.controller.resources | nindent 12 }}
+        - name: provisioner
+          image: {{ .Values.images.provisioner }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --timeout=300s
+            - --default-fstype={{ .Values.storageClass.fsType }}
+            - --worker-threads=10
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        - name: attacher
+          image: {{ .Values.images.attacher }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --timeout=300s
+            - --worker-threads=10
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        - name: resizer
+          image: {{ .Values.images.resizer }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --timeout=300s
+            - --workers=5
+            - --handle-volume-inuse-error=false
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        {{- if .Values.snapshots.enabled }}
+        - name: snapshotter
+          image: {{ .Values.images.snapshotter }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --leader-election
+            - --timeout=300s
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+        {{- end }}
+        - name: liveness-probe
+          image: {{ .Values.images.livenessProbe }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --probe-timeout=5s
+          securityContext: {{- include "manageit.restricted" . | nindent 12 }}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+      volumes:
+        - name: socket
+          emptyDir: {}
+{{- end }}

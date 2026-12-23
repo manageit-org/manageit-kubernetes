@@ -1,0 +1,22 @@
+# Build from the repository root:
+#   docker build -f build/Dockerfile.csi --build-context cloudgo=../manageit-cloud-go .
+# The node service needs the file system tools, so this image is not distroless.
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+WORKDIR /src/manageit-kubernetes
+COPY --from=cloudgo . /src/manageit-cloud-go
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags "-s -w -X github.com/manageit-org/manageit-kubernetes/internal/csi.Version=$VERSION" \
+    -o /out/manageit-csi ./cmd/manageit-csi
+
+FROM debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates e2fsprogs xfsprogs util-linux mount \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/manageit-csi /manageit-csi
+ENTRYPOINT ["/manageit-csi"]
