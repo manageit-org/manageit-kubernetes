@@ -84,6 +84,21 @@ helm install manageit deploy/helm/manageit-kubernetes --namespace kube-system \
   --set images.csi.repository=registry.example.com/manageit-csi
 ```
 
+The storage driver's helper images come from `registry.k8s.io`, which answers
+servers in Iran with 403. Name a registry that carries them, in a values file:
+
+```yaml
+images:
+  provisioner: REGISTRY/sig-storage/csi-provisioner:v6.4.1
+  attacher: REGISTRY/sig-storage/csi-attacher:v4.13.1
+  resizer: REGISTRY/sig-storage/csi-resizer:v2.3.1
+  snapshotter: REGISTRY/sig-storage/csi-snapshotter:v8.7.1
+  registrar: REGISTRY/sig-storage/csi-node-driver-registrar:v2.18.1
+  livenessProbe: REGISTRY/sig-storage/livenessprobe:v2.20.1
+```
+
+Use your own mirror if you can: these containers get access to your volumes.
+
 A token given with `--set` stays in your shell history and in the Helm release.
 To avoid that, make the Secret yourself (see
 `deploy/manifests/secret.example.yaml`) and pass `--set existingSecret=manageit`.
