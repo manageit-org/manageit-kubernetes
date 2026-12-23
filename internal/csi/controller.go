@@ -34,9 +34,9 @@ const (
 	// How often a volume that failed to be created is replaced.
 	maxRecreates = 3
 
-	// How many attach and detach calls run at once. The API answers one only when
-	// the platform has taken it, and the platform takes those of a server one by
-	// one: more at once wait no shorter, and keep the API busy for others.
+	// How many volumes are attached or detached at once. The platform works on
+	// those of a server one by one, and a call that waits too long for its turn
+	// there can get lost.
 	maxMoves = 3
 )
 
@@ -54,15 +54,6 @@ type Controller struct {
 // NewController returns the controller service for one project.
 func NewController(c *cloud.Cloud) *Controller {
 	return &Controller{cloud: c, moves: make(chan struct{}, maxMoves), recreated: map[string]int{}}
-}
-
-// attach asks for a volume to be attached, when its turn comes. The API refuses
-// a volume that was attached elsewhere in the meantime.
-func (s *Controller) attach(ctx context.Context, id, serverID string) error {
-	return s.move(ctx, func(bool) error {
-		_, err := s.cloud.API.Volumes.Attach(ctx, s.cloud.Project, id, serverID)
-		return err
-	})
 }
 
 // detach asks for a volume to be detached, when its turn comes. The API takes it
@@ -84,10 +75,19 @@ func (s *Controller) detach(ctx context.Context, seen *manageit.Volume) error {
 	})
 }
 
-// move runs call when fewer than maxMoves others run, and tells it whether it
-// had to wait.
+// move runs call when its turn comes, and tells it whether it had to wait.
 func (s *Controller) move(ctx context.Context, call func(waited bool) error) error {
-	waited := false
+	release, waited, err := s.turn(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return call(waited)
+}
+
+// turn waits until fewer than maxMoves others have a turn. It tells whether it
+// had to wait, and the turn lasts until release is called.
+func (s *Controller) turn(ctx context.Context) (release func(), waited bool, err error) {
 	select {
 	case s.moves <- struct{}{}:
 	default:
@@ -95,11 +95,10 @@ func (s *Controller) move(ctx context.Context, call func(waited bool) error) err
 		select {
 		case s.moves <- struct{}{}:
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, true, ctx.Err()
 		}
 	}
-	defer func() { <-s.moves }()
-	return call(waited)
+	return func() { <-s.moves }, waited, nil
 }
 
 // ControllerGetCapabilities says what the controller can do.
@@ -482,7 +481,14 @@ func (s *Controller) ControllerPublishVolume(ctx context.Context, req *spec.Cont
 			if asked {
 				return nil, status.Errorf(codes.Unavailable, "attaching volume %s to server %s failed", id, server.Name)
 			}
-			if err := s.attach(ctx, id, server.ID); err != nil {
+			// The turn lasts until the volume is attached. The API refuses a
+			// volume that was attached elsewhere during the wait for it.
+			release, _, err := s.turn(ctx)
+			if err != nil {
+				return nil, apiError(err, "attaching volume "+id)
+			}
+			defer release()
+			if _, err := s.cloud.API.Volumes.Attach(ctx, s.cloud.Project, id, server.ID); err != nil {
 				if manageit.IsValidation(err) {
 					return nil, status.Errorf(codes.Unavailable, "the platform refused to attach volume %s for now: %v", id, err)
 				}

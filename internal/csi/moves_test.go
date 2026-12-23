@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -142,4 +143,47 @@ func TestDetachAfterAWait(t *testing.T) {
 			t.Fatal("a volume in use was taken")
 		}
 	})
+}
+
+// An accepted attach still waits inside the platform, so the next one is sent
+// only when a volume is attached, not when a call was answered.
+func TestAttachKeepsItsTurnUntilTheVolumeIsAttached(t *testing.T) {
+	api, c := newController(t)
+	ids := make([]string, 3*maxMoves)
+	for i := range ids {
+		ids[i] = makeVolume(t, c, fmt.Sprintf("pvc-%d", i)).VolumeId
+	}
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() {
+			if _, err := publish(deadline(t), c, id, nodeA); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	finished := make(chan struct{})
+	go func() { wg.Wait(); close(finished) }()
+	most := 0
+	for running := true; running; {
+		select {
+		case <-finished:
+			running = false
+		case <-time.After(time.Millisecond / 4):
+		}
+		n := 0
+		api.Lock()
+		for _, v := range api.Volumes {
+			if v.Status == manageit.VolumeAttaching {
+				n++
+			}
+		}
+		api.Unlock()
+		most = max(most, n)
+	}
+	if most == 0 || most > maxMoves {
+		t.Errorf("%d volumes were attaching at once, want 1 to %d", most, maxMoves)
+	}
+	if len(c.moves) != 0 {
+		t.Errorf("%d turns were not given back", len(c.moves))
+	}
 }
