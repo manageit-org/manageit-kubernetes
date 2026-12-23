@@ -33,6 +33,11 @@ const (
 
 	// How often a volume that failed to be created is replaced.
 	maxRecreates = 3
+
+	// How many attach and detach calls run at once. The API answers one only when
+	// the platform has taken it, and the platform takes those of a server one by
+	// one: more at once wait no shorter, and keep the API busy for others.
+	maxMoves = 3
 )
 
 // Controller is the CSI controller service.
@@ -40,6 +45,7 @@ type Controller struct {
 	spec.UnimplementedControllerServer
 	cloud *cloud.Cloud
 	locks keyLocks
+	moves chan struct{}
 
 	mu        sync.Mutex
 	recreated map[string]int
@@ -47,7 +53,33 @@ type Controller struct {
 
 // NewController returns the controller service for one project.
 func NewController(c *cloud.Cloud) *Controller {
-	return &Controller{cloud: c, recreated: map[string]int{}}
+	return &Controller{cloud: c, moves: make(chan struct{}, maxMoves), recreated: map[string]int{}}
+}
+
+// attach asks for a volume to be attached, when its turn comes.
+func (s *Controller) attach(ctx context.Context, id, serverID string) error {
+	return s.move(ctx, func() error {
+		_, err := s.cloud.API.Volumes.Attach(ctx, s.cloud.Project, id, serverID)
+		return err
+	})
+}
+
+// detach asks for a volume to be detached, when its turn comes.
+func (s *Controller) detach(ctx context.Context, id string) error {
+	return s.move(ctx, func() error {
+		_, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, id)
+		return err
+	})
+}
+
+func (s *Controller) move(ctx context.Context, call func() error) error {
+	select {
+	case s.moves <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.moves }()
+	return call()
 }
 
 // ControllerGetCapabilities says what the controller can do.
@@ -352,7 +384,7 @@ func (s *Controller) DeleteVolume(ctx context.Context, req *spec.DeleteVolumeReq
 		// A server still on record stops the delete until the volume is
 		// "detached". The API now clears it when an attach fails, but did not
 		// always.
-		if _, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, id); err != nil && !manageit.IsConflict(err) && !manageit.IsNotFound(err) {
+		if err := s.detach(ctx, id); err != nil && !manageit.IsConflict(err) && !manageit.IsNotFound(err) {
 			return nil, apiError(err, "clearing the failed attachment of volume "+id)
 		}
 		for volume.Status != manageit.VolumeAvailable || volume.Server != nil {
@@ -430,8 +462,7 @@ func (s *Controller) ControllerPublishVolume(ctx context.Context, req *spec.Cont
 			if asked {
 				return nil, status.Errorf(codes.Unavailable, "attaching volume %s to server %s failed", id, server.Name)
 			}
-			_, err := s.cloud.API.Volumes.Attach(ctx, s.cloud.Project, id, server.ID)
-			if err != nil {
+			if err := s.attach(ctx, id, server.ID); err != nil {
 				if manageit.IsValidation(err) {
 					return nil, status.Errorf(codes.Unavailable, "the platform refused to attach volume %s for now: %v", id, err)
 				}
@@ -521,7 +552,7 @@ func (s *Controller) ControllerUnpublishVolume(ctx context.Context, req *spec.Co
 				if asked {
 					return nil, status.Errorf(codes.Aborted, "detaching volume %s failed", id)
 				}
-				_, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, id)
+				err := s.detach(ctx, id)
 				switch {
 				case manageit.IsNotFound(err):
 					return done, nil
