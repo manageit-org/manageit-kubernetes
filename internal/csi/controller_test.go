@@ -173,15 +173,27 @@ func TestPublish(t *testing.T) {
 		}
 	})
 
-	t.Run("an attach that fails quietly, and deleting after it", func(t *testing.T) {
+	t.Run("an attach that fails quietly can be tried again", func(t *testing.T) {
 		api, c := newController(t)
 		v := makeVolume(t, c, "pvc-1")
 		api.FailAttach = 1
 		_, err := publish(deadline(t), c, v.VolumeId, nodeA)
 		wantCode(t, err, codes.Unavailable)
-		if api.Volume(v.VolumeId).Server == nil {
-			t.Fatal("the fake should keep the server on the record")
+		if got := api.Volume(v.VolumeId); got.Status != manageit.VolumeAvailable || got.Server != nil {
+			t.Fatal(got.Status, got.Server)
 		}
+		if _, err := publish(deadline(t), c, v.VolumeId, nodeA); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// The API no longer leaves this behind, but records made before may have it.
+	t.Run("an available volume with a server on record is deleted", func(t *testing.T) {
+		api, c := newController(t)
+		v := makeVolume(t, c, "pvc-1")
+		api.Lock()
+		api.Volumes[0].Server = &manageit.Ref{ID: "srvA", Name: "node-a"}
+		api.Unlock()
 		if _, err := c.DeleteVolume(deadline(t), &spec.DeleteVolumeRequest{VolumeId: v.VolumeId}); err != nil {
 			t.Fatal(err)
 		}
@@ -259,6 +271,41 @@ func TestUnpublish(t *testing.T) {
 		}
 		if v := api.Volume(id); v.Status != manageit.VolumeAvailable {
 			t.Fatal(v.Status)
+		}
+	})
+
+	t.Run("a detach already under way is waited for", func(t *testing.T) {
+		api, c, id := attached(t)
+		api.Lock()
+		api.SettleAfter = 4
+		api.Unlock()
+		if _, err := c.cloud.API.Volumes.Detach(deadline(t), fakeapi.Project, id); err != nil {
+			t.Fatal(err)
+		}
+		if v := api.Volume(id); v.Status != manageit.VolumeDetaching || v.Server == nil {
+			t.Fatal(v.Status, v.Server)
+		}
+		if err := unpublish(deadline(t), c, id, nodeA); err != nil {
+			t.Fatal(err)
+		}
+		if v := api.Volume(id); v.Status != manageit.VolumeAvailable || v.Server != nil {
+			t.Fatal(v.Status, v.Server)
+		}
+		if n := api.Count("POST", "/detach"); n != 1 {
+			t.Fatalf("asked %d times", n)
+		}
+	})
+
+	t.Run("a failed volume still on the node is detached first", func(t *testing.T) {
+		api, c, id := attached(t)
+		api.Lock()
+		api.Volumes[0].Status = manageit.VolumeError
+		api.Unlock()
+		if err := unpublish(deadline(t), c, id, nodeA); err != nil {
+			t.Fatal(err)
+		}
+		if v := api.Volume(id); v.Server != nil || api.Count("POST", "/detach") != 1 {
+			t.Fatal("reported detached while on", v.Server)
 		}
 	})
 

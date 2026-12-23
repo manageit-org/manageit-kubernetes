@@ -699,3 +699,161 @@ func TestPermanentRefusalsEnd(t *testing.T) {
 		})
 	}
 }
+
+// Each of these alone keeps a load balancer that did not come up from being
+// deleted.
+func TestEachGuardAgainstReplacing(t *testing.T) {
+	unserved := func(lb *manageit.LoadBalancer) {
+		lb.Description = strings.Replace(lb.Description, "served=true", "served=false", 1)
+	}
+	tests := map[string]struct {
+		keepStatus bool
+		arrange    func(*manageit.LoadBalancer)
+	}{
+		"the Service has an address": {keepStatus: true, arrange: func(lb *manageit.LoadBalancer) {
+			unserved(lb)
+			lb.FloatingIPs = []manageit.FloatingIP{}
+		}},
+		"the mark is gone": {arrange: func(lb *manageit.LoadBalancer) {
+			lb.Description = ""
+			lb.FloatingIPs = []manageit.FloatingIP{}
+		}},
+		"the address is bound": {arrange: func(lb *manageit.LoadBalancer) {
+			unserved(lb)
+			lb.ProvisioningStatus = manageit.LoadBalancerError
+		}},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := service(nil)
+			f.mustEnsure(svc)
+			f.api.Lock()
+			tt.arrange(f.api.LBs[0])
+			f.api.Unlock()
+			time.Sleep(50 * time.Millisecond)
+			if !tt.keepStatus {
+				svc = service(nil)
+			}
+			if err := f.ensure(svc); err == nil {
+				t.Error("expected an error")
+			}
+			if f.count() != 1 || f.api.Count("DELETE", "/load-balancers/") != 0 {
+				t.Fatal("deleted", f.api.Log)
+			}
+		})
+	}
+}
+
+// second adds a copy of the only load balancer, a little younger.
+func second(f *fixture, change func(*manageit.LoadBalancer)) {
+	f.api.Lock()
+	defer f.api.Unlock()
+	extra := *f.api.LBs[0]
+	extra.ID, extra.CreatedAt = "newer", extra.CreatedAt.Add(time.Second)
+	if change != nil {
+		change(&extra)
+	}
+	f.api.LBs = append(f.api.LBs, &extra)
+}
+
+func TestTwoServedAreBothKept(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	second(f, nil)
+	if err := f.ensure(svc); err == nil {
+		t.Error("expected an error")
+	}
+	if f.count() != 2 || f.api.Count("DELETE", "/load-balancers/") != 0 {
+		t.Fatal("deleted", f.api.Log)
+	}
+}
+
+func TestBusySpareIsNotForgotten(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	second(f, func(lb *manageit.LoadBalancer) {
+		lb.Description = strings.Replace(lb.Description, "served=true", "served=false", 1)
+		lb.FloatingIPs = []manageit.FloatingIP{}
+		lb.ProvisioningStatus = manageit.LoadBalancerPendingCreate
+	})
+	_, err := f.p.loadBalancers.EnsureLoadBalancer(context.Background(), clusterName, svc, f.nodes)
+	var retry *cpapi.RetryError
+	if !errors.As(err, &retry) || !strings.Contains(err.Error(), "spare") {
+		t.Fatal("got", err)
+	}
+}
+
+// Every lasting error of a reconciliation must still leave the members right.
+func TestLastingErrorsStillUpdateMembers(t *testing.T) {
+	tests := map[string]func(*fixture, *v1.Service){
+		"an unknown subnet":  func(_ *fixture, s *v1.Service) { s.Annotations = map[string]string{AnnotationSubnet: "nope"} },
+		"an unknown network": func(_ *fixture, s *v1.Service) { s.Annotations = map[string]string{AnnotationNetwork: "nope"} },
+		"two that claim it":  func(f *fixture, _ *v1.Service) { second(f, nil) },
+		"a foreign listener": func(f *fixture, s *v1.Service) {
+			f.api.Lock()
+			defer f.api.Unlock()
+			f.api.LBs[0].Listeners = append(f.api.LBs[0].Listeners, manageit.Listener{ID: "x", Name: "mine", Protocol: "TCP", ProtocolPort: 443})
+			s.Spec.Ports = append(s.Spec.Ports, v1.ServicePort{Name: "tls", Port: 443, NodePort: 30443})
+		},
+	}
+	for name, arrange := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := service(nil)
+			f.mustEnsure(svc)
+			arrange(f, svc)
+			f.nodes = f.nodes[1:]
+			if err := f.ensure(svc); err == nil {
+				t.Fatal("expected an error")
+			}
+			f.api.Lock()
+			defer f.api.Unlock()
+			for _, pool := range f.api.LBs[0].Pools {
+				if got := members(pool); len(got) != 1 || got["192.168.0.11"] == 0 {
+					t.Fatal(got)
+				}
+			}
+		})
+	}
+}
+
+// Someone renamed it and rewrote its description in the console.
+func TestUnrecognisableLoadBalancer(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	f.api.Lock()
+	f.api.LBs[0].Name, f.api.LBs[0].Description = "web shop", "ours"
+	f.api.Unlock()
+	ctx := context.Background()
+	writes := f.writes()
+	if err := f.ensure(svc); err == nil || !strings.Contains(err.Error(), "neither its name nor its mark") {
+		t.Error("ensure", err)
+	}
+	if _, _, err := f.p.loadBalancers.GetLoadBalancer(ctx, clusterName, svc); err == nil {
+		t.Error("get")
+	}
+	if err := f.p.loadBalancers.EnsureLoadBalancerDeleted(ctx, clusterName, svc); err == nil {
+		t.Error("delete")
+	}
+	if f.count() != 1 || f.writes() != writes {
+		t.Fatal("touched", f.api.Log)
+	}
+}
+
+func TestOldFailureIsWordedAsSuch(t *testing.T) {
+	f := newFixture(t)
+	f.api.NoPublicIP = 1
+	_ = f.ensure(service(nil))
+	f.api.Lock()
+	f.api.LBs[0].CreatedAt = time.Now().Add(-2 * maxReplaceAge)
+	f.api.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	err := f.ensure(service(nil))
+	if err == nil || !strings.Contains(err.Error(), "over an hour") || strings.Contains(err.Error(), "may have served") {
+		t.Fatal(err)
+	}
+}

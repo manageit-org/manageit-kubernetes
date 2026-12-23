@@ -358,7 +358,7 @@ func (s *Server) volumes(method string, rest []string, body []byte) (int, any) {
 		if i < 0 {
 			return http.StatusUnprocessableEntity, "No such server."
 		}
-		if v.Status != manageit.VolumeAvailable {
+		if v.Status != manageit.VolumeAvailable || v.Server != nil {
 			return http.StatusConflict, "Only an available volume can be attached."
 		}
 		v.Server = &manageit.Ref{ID: id, Name: s.Servers[i].Name}
@@ -370,7 +370,7 @@ func (s *Server) volumes(method string, rest []string, body []byte) (int, any) {
 		s.later(v.ID, func() {
 			v.Status = manageit.VolumeInUse
 			if failed {
-				v.Status = manageit.VolumeAvailable
+				v.Status, v.Server = manageit.VolumeAvailable, nil
 			}
 		})
 		return http.StatusOK, v
@@ -378,15 +378,18 @@ func (s *Server) volumes(method string, rest []string, body []byte) (int, any) {
 		if v.Server == nil {
 			return http.StatusConflict, "The volume is not attached to a server."
 		}
+		if v.Status == manageit.VolumeDetaching {
+			return http.StatusConflict, "The volume is already being detached."
+		}
 		was := v.Status
 		server := v.Server
-		v.Server, v.Status = nil, manageit.VolumeDetaching
+		v.Status = manageit.VolumeDetaching
 		failed := s.FailDetach > 0 && was == manageit.VolumeInUse
 		if failed {
 			s.FailDetach--
 		}
 		s.later(v.ID, func() {
-			v.Status = manageit.VolumeAvailable
+			v.Status, v.Server = manageit.VolumeAvailable, nil
 			if failed {
 				// The API gives the volume its server back.
 				v.Status, v.Server = manageit.VolumeInUse, server

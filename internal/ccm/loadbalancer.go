@@ -69,16 +69,36 @@ func (l *loadBalancers) lock(service *v1.Service) func() {
 }
 
 // find returns every load balancer that is this Service's, by name or by tag,
-// whatever its state.
+// whatever its state. One that only holds the Service's address is neither
+// taken over nor forgotten: with none found, that is an error.
 func (l *loadBalancers) find(ctx context.Context, cluster string, service *v1.Service) ([]manageit.LoadBalancer, error) {
 	all, err := l.cloud.API.LoadBalancers.List(ctx, l.cloud.Project)
 	if err != nil {
 		return nil, err
 	}
 	name := Name(cluster, service)
-	return slices.DeleteFunc(all, func(lb manageit.LoadBalancer) bool {
-		return lb.Name != name && !tagged(lb.Description, cluster, service)
-	}), nil
+	var found []manageit.LoadBalancer
+	stray := ""
+	for _, lb := range all {
+		switch {
+		case lb.Name == name || tagged(lb.Description, cluster, service):
+			found = append(found, lb)
+		case holds(&lb, service):
+			stray = lb.ID
+		}
+	}
+	if len(found) == 0 && stray != "" {
+		return nil, fmt.Errorf("load balancer %s has the Service's address but neither its name nor its mark: give it the name %s again, or delete it", stray, name)
+	}
+	return found, nil
+}
+
+// holds reports whether the load balancer has an address the Service was given.
+func holds(lb *manageit.LoadBalancer, service *v1.Service) bool {
+	return slices.ContainsFunc(service.Status.LoadBalancer.Ingress, func(ingress v1.LoadBalancerIngress) bool {
+		return ingress.IP != "" && (ingress.IP == lb.VIPAddress ||
+			slices.ContainsFunc(lb.FloatingIPs, func(ip manageit.FloatingIP) bool { return ip.Address == ingress.IP }))
+	})
 }
 
 // GetLoadBalancer reports whether the Service has a load balancer.
@@ -179,12 +199,19 @@ func neverServed(lb *manageit.LoadBalancer) bool {
 
 // replaceFailed deletes a load balancer that did not come up, to be made again.
 func (l *loadBalancers) replaceFailed(ctx context.Context, service *v1.Service, lb *manageit.LoadBalancer, why string) error {
-	if len(service.Status.LoadBalancer.Ingress) > 0 || !neverServed(lb) || time.Since(lb.CreatedAt) > maxReplaceAge {
+	kept := ""
+	switch {
+	case len(service.Status.LoadBalancer.Ingress) > 0 || !neverServed(lb):
+		kept = "it may have served, so it is not replaced"
+	case time.Since(lb.CreatedAt) > maxReplaceAge:
+		kept = "it was ordered over an hour ago, so it is no longer replaced on its own"
+	}
+	if kept != "" {
 		// Have the API look again, in case it has been repaired.
 		if err := l.poke(ctx, lb, lb.Description); err != nil {
 			return err
 		}
-		return fmt.Errorf("load balancer %s %s; it may have served, so it is not replaced: have it repaired, or delete and recreate the Service", lb.ID, why)
+		return fmt.Errorf("load balancer %s %s; %s: have it repaired, or delete and recreate the Service", lb.ID, why, kept)
 	}
 	l.mu.Lock()
 	count := l.recreated[string(service.UID)]
@@ -239,8 +266,8 @@ func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *
 	l.ports[string(service.UID)] = memberWish(service).ports
 	l.mu.Unlock()
 
-	// A refused setting must not hold the members back: the service controller
-	// retries a failed node update by coming here, and only here.
+	// An error that will not pass must not hold the members back: the service
+	// controller retries a failed node update by coming here, and only here.
 	refused := func(refusal error) error {
 		if err := l.syncMembers(ctx, cluster, service, nodes); err != nil {
 			// Not wrapped: the refusal decides how this is retried.
@@ -255,7 +282,7 @@ func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *
 
 	backends, err := l.backends(ctx, w, nodes)
 	if err != nil {
-		return nil, err
+		return nil, refused(err)
 	}
 	var result *v1.LoadBalancerStatus
 	err = l.until(ctx, func() (bool, string, error) {
@@ -267,10 +294,15 @@ func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *
 			return false, "the load balancer", l.create(ctx, cluster, service, w, backends)
 		}
 		lb := l.choose(service, found)
-		if err := l.removeDuplicates(ctx, cluster, service, found); err != nil {
+		spare, err := l.removeDuplicates(ctx, cluster, service, found)
+		if err != nil {
 			return false, "", err
 		}
 		done, waitingFor, err := l.step(ctx, cluster, service, w, backends, lb)
+		if done && spare {
+			// It is paid for: come back until it has gone.
+			done, waitingFor = false, "the spare load balancer to go"
+		}
 		if done && err == nil {
 			l.mu.Lock()
 			delete(l.recreated, string(service.UID))
@@ -279,12 +311,12 @@ func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *
 		}
 		return done, waitingFor, err
 	})
-	var recreation *recreationError
-	if errors.As(err, &recreation) {
-		return nil, refused(err)
-	}
-	if err != nil {
+	var retry *cpapi.RetryError
+	switch {
+	case errors.As(err, &retry):
 		return nil, err
+	case err != nil:
+		return nil, refused(err)
 	}
 	return result, nil
 }
@@ -355,10 +387,8 @@ func (l *loadBalancers) syncMembers(ctx context.Context, cluster string, service
 // address, else one that has served, else the oldest. It orders found so.
 func (l *loadBalancers) choose(service *v1.Service, found []manageit.LoadBalancer) *manageit.LoadBalancer {
 	rank := func(lb manageit.LoadBalancer) int {
-		for _, ingress := range service.Status.LoadBalancer.Ingress {
-			if ingress.IP == lb.VIPAddress || slices.ContainsFunc(lb.FloatingIPs, func(ip manageit.FloatingIP) bool { return ip.Address == ingress.IP }) {
-				return 0
-			}
+		if holds(&lb, service) {
+			return 0
 		}
 		if !neverServed(&lb) {
 			return 1
@@ -372,17 +402,21 @@ func (l *loadBalancers) choose(service *v1.Service, found []manageit.LoadBalance
 }
 
 // removeDuplicates deletes the further load balancers of a Service that this
-// controller made and never gave out. found is as ordered by choose.
-func (l *loadBalancers) removeDuplicates(ctx context.Context, cluster string, service *v1.Service, found []manageit.LoadBalancer) error {
+// controller made and never gave out. found is as ordered by choose. It reports
+// whether one is too busy to be deleted yet.
+func (l *loadBalancers) removeDuplicates(ctx context.Context, cluster string, service *v1.Service, found []manageit.LoadBalancer) (busy bool, err error) {
 	for _, extra := range found[1:] {
 		if extra.Name != Name(cluster, service) || !tagged(extra.Description, cluster, service) || !neverServed(&extra) {
-			return fmt.Errorf("load balancers %s and %s both claim this Service: delete one", found[0].ID, extra.ID)
+			return false, fmt.Errorf("load balancers %s and %s both claim this Service: delete one", found[0].ID, extra.ID)
 		}
-		if err := l.delete(ctx, extra.ID); err != nil && !manageit.IsConflict(err) {
-			return err
+		switch err := l.delete(ctx, extra.ID); {
+		case manageit.IsConflict(err):
+			busy = true
+		case err != nil:
+			return false, err
 		}
 	}
-	return nil
+	return busy, nil
 }
 
 // step looks at an existing load balancer and does the next thing about it. It
@@ -447,13 +481,6 @@ func (l *loadBalancers) step(ctx context.Context, cluster string, service *v1.Se
 	return true, "", nil
 }
 
-// recreationError is a changed setting that needs another load balancer.
-type recreationError struct{ annotation, loadBalancer string }
-
-func (e *recreationError) Error() string {
-	return fmt.Sprintf("%s cannot be changed on load balancer %s: restore it, or delete and recreate the Service, which gives it a new address", e.annotation, e.loadBalancer)
-}
-
 // refuseRecreation refuses a setting that only another load balancer could
 // have. Replacing it would release the address for good, and the new one may be
 // refused, so that is left to whoever owns the Service.
@@ -490,7 +517,7 @@ func (l *loadBalancers) refuseRecreation(ctx context.Context, service *v1.Servic
 	if changed == "" {
 		return nil
 	}
-	err := &recreationError{annotation: changed, loadBalancer: lb.ID}
+	err := fmt.Errorf("%s cannot be changed on load balancer %s: restore it, or delete and recreate the Service, which gives it a new address", changed, lb.ID)
 	l.recorder.Event(service, v1.EventTypeWarning, "RecreationNeeded", err.Error())
 	return err
 }

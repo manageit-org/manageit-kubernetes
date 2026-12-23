@@ -349,8 +349,9 @@ func (s *Controller) DeleteVolume(ctx context.Context, req *spec.DeleteVolumeReq
 		(volume.Status == manageit.VolumeInUse && volume.Server != nil):
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %s is attached to a server", id)
 	case volume.Status == manageit.VolumeAvailable && volume.Server != nil:
-		// An attach that failed leaves the server on the record, which stops
-		// the delete until the volume is "detached".
+		// A server still on record stops the delete until the volume is
+		// "detached". The API now clears it when an attach fails, but did not
+		// always.
 		if _, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, id); err != nil && !manageit.IsConflict(err) && !manageit.IsNotFound(err) {
 			return nil, apiError(err, "clearing the failed attachment of volume "+id)
 		}
@@ -489,13 +490,13 @@ func (s *Controller) ControllerUnpublishVolume(ctx context.Context, req *spec.Co
 	for {
 		attached := false
 		switch volume.Status {
-		case manageit.VolumeAvailable, manageit.VolumeError, manageit.VolumeCreating, manageit.VolumeDeleting:
+		case manageit.VolumeAvailable, manageit.VolumeCreating, manageit.VolumeDeleting:
 			return done, nil
 		case manageit.VolumeDetaching, manageit.VolumeExtending:
 			// Wait for it to settle.
 		case manageit.VolumeInUse, manageit.VolumeAttaching, manageit.VolumeReserved:
 			attached = true
-		case manageit.VolumeMaintenance, manageit.VolumeErrorDeleting, manageit.VolumeErrorExtending:
+		case manageit.VolumeError, manageit.VolumeMaintenance, manageit.VolumeErrorDeleting, manageit.VolumeErrorExtending:
 			if volume.Server == nil {
 				return done, nil
 			}

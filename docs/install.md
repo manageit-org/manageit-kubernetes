@@ -176,8 +176,10 @@ If two load balancers claim one Service and the spare one already has its
 address, neither is deleted: delete the spare in the console.
 
 Load balancers, listeners and pools you make yourself are left alone. Do not
-rename the load balancer the controller made or its listeners and pools: their
-names say which port they serve.
+rename the load balancer the controller made or its listeners and pools, and do
+not edit its description: the names say which port they serve, and the name and
+description say whose the load balancer is. One that has lost both is not taken
+over, and the Service reports an error until it has its name back or is deleted.
 
 ## Volumes
 
