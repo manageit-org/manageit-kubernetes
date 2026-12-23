@@ -56,30 +56,50 @@ func NewController(c *cloud.Cloud) *Controller {
 	return &Controller{cloud: c, moves: make(chan struct{}, maxMoves), recreated: map[string]int{}}
 }
 
-// attach asks for a volume to be attached, when its turn comes.
+// attach asks for a volume to be attached, when its turn comes. The API refuses
+// a volume that was attached elsewhere in the meantime.
 func (s *Controller) attach(ctx context.Context, id, serverID string) error {
-	return s.move(ctx, func() error {
+	return s.move(ctx, func(bool) error {
 		_, err := s.cloud.API.Volumes.Attach(ctx, s.cloud.Project, id, serverID)
 		return err
 	})
 }
 
-// detach asks for a volume to be detached, when its turn comes.
-func (s *Controller) detach(ctx context.Context, id string) error {
-	return s.move(ctx, func() error {
-		_, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, id)
+// detach asks for a volume to be detached, when its turn comes. The API takes it
+// off whatever server it is on, so a volume that changed during the wait is left
+// alone: the caller starts again from what it is now.
+func (s *Controller) detach(ctx context.Context, seen *manageit.Volume) error {
+	return s.move(ctx, func(waited bool) error {
+		if waited {
+			now, err := s.cloud.API.Volumes.Get(ctx, s.cloud.Project, seen.ID)
+			if err != nil {
+				return err
+			}
+			if now.Status != seen.Status || now.Server == nil || now.Server.ID != seen.Server.ID {
+				return status.Errorf(codes.Aborted, "volume %s changed while its detach waited for others", seen.ID)
+			}
+		}
+		_, err := s.cloud.API.Volumes.Detach(ctx, s.cloud.Project, seen.ID)
 		return err
 	})
 }
 
-func (s *Controller) move(ctx context.Context, call func() error) error {
+// move runs call when fewer than maxMoves others run, and tells it whether it
+// had to wait.
+func (s *Controller) move(ctx context.Context, call func(waited bool) error) error {
+	waited := false
 	select {
 	case s.moves <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	default:
+		waited = true
+		select {
+		case s.moves <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	defer func() { <-s.moves }()
-	return call()
+	return call(waited)
 }
 
 // ControllerGetCapabilities says what the controller can do.
@@ -384,7 +404,7 @@ func (s *Controller) DeleteVolume(ctx context.Context, req *spec.DeleteVolumeReq
 		// A server still on record stops the delete until the volume is
 		// "detached". The API now clears it when an attach fails, but did not
 		// always.
-		if err := s.detach(ctx, id); err != nil && !manageit.IsConflict(err) && !manageit.IsNotFound(err) {
+		if err := s.detach(ctx, volume); err != nil && !manageit.IsConflict(err) && !manageit.IsNotFound(err) {
 			return nil, apiError(err, "clearing the failed attachment of volume "+id)
 		}
 		for volume.Status != manageit.VolumeAvailable || volume.Server != nil {
@@ -552,7 +572,7 @@ func (s *Controller) ControllerUnpublishVolume(ctx context.Context, req *spec.Co
 				if asked {
 					return nil, status.Errorf(codes.Aborted, "detaching volume %s failed", id)
 				}
-				err := s.detach(ctx, id)
+				err := s.detach(ctx, volume)
 				switch {
 				case manageit.IsNotFound(err):
 					return done, nil
