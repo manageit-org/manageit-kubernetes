@@ -266,7 +266,7 @@ spec:
         kubernetes.io/os: linux
       containers:
         - name: csi
-          image: "ghcr.io/manageit-org/manageit-csi:0.1.0"
+          image: "REGISTRY/manageit-csi:0.1.0"
           args:
             - --mode=node
             - --endpoint=unix:///csi/csi.sock
@@ -369,7 +369,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: cloud-controller-manager
-          image: "ghcr.io/manageit-org/manageit-cloud-controller-manager:0.1.0"
+          image: "REGISTRY/manageit-cloud-controller-manager:0.1.0"
           args:
             - --cloud-provider=manageit
             - --cluster-name=kubernetes
@@ -445,7 +445,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: csi
-          image: "ghcr.io/manageit-org/manageit-csi:0.1.0"
+          image: "REGISTRY/manageit-csi:0.1.0"
           args:
             - --mode=controller
             - --endpoint=unix:///csi/csi.sock

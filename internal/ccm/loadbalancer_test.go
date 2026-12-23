@@ -2,7 +2,10 @@ package ccm
 
 import (
 	"context"
+	"errors"
+	cpapi "k8s.io/cloud-provider/api"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,13 +34,14 @@ func TestPublicLoadBalancer(t *testing.T) {
 	if lb.Pools[0].HealthMonitor.Type != "TCP" || lb.Listeners[0].ProtocolPort != 80 {
 		t.Fatal(lb.Pools[0].HealthMonitor, lb.Listeners[0])
 	}
-	// Everything is ordered in one request.
-	if n := f.writes(); n != 1 {
+	// Everything is ordered in one request, and marked before the address is
+	// given out.
+	if n := f.writes(); n != 2 {
 		t.Fatalf("%d writes", n)
 	}
 	f.mustEnsure(svc)
-	if n := f.writes(); n != 1 {
-		t.Fatalf("an unchanged service caused %d writes", n-1)
+	if n := f.writes(); n != 2 {
+		t.Fatalf("an unchanged service caused %d writes", n-2)
 	}
 }
 
@@ -59,7 +63,7 @@ func TestPrivateNodes(t *testing.T) {
 		f := newFixture(t)
 		f.route()
 		f.mustEnsure(service(nil))
-		if f.api.Subnets[f.only().ID] != privateSub || f.writes() != 1 {
+		if f.api.Subnets[f.only().ID] != privateSub || f.writes() != 2 {
 			t.Fatal(f.api.Subnets, f.writes())
 		}
 	})
@@ -90,12 +94,9 @@ func TestInternalLoadBalancer(t *testing.T) {
 		}
 	})
 
-	t.Run("made public, it is replaced", func(t *testing.T) {
+	t.Run("made public, it is refused", func(t *testing.T) {
 		delete(svc.Annotations, AnnotationInternal)
-		f.mustEnsure(svc)
-		if now := f.only(); now.ID == lb.ID || len(now.FloatingIPs) != 1 {
-			t.Fatal(now)
-		}
+		wantRecreate(t, f, f.ensure(svc), lb.ID)
 	})
 }
 
@@ -387,6 +388,8 @@ func TestDuplicates(t *testing.T) {
 	f.api.Lock()
 	second := *f.api.LBs[0]
 	second.ID, second.CreatedAt, second.FloatingIPs = "newer", second.CreatedAt.Add(time.Hour), []manageit.FloatingIP{}
+	// As a second order leaves it: never given out.
+	second.Description = strings.Replace(second.Description, "served=true", "served=false", 1)
 	f.api.LBs = append(f.api.LBs, &second)
 	f.api.Unlock()
 	address := svc.Status.LoadBalancer.Ingress[0].IP
@@ -429,7 +432,7 @@ func TestUnusableChangeDeletesNothing(t *testing.T) {
 	})
 }
 
-func TestNodeUpdateNeverReplaces(t *testing.T) {
+func TestNodeUpdateKeepsMembersOfAChangedService(t *testing.T) {
 	f := newFixture(t)
 	svc := service(nil)
 	f.mustEnsure(svc)
@@ -443,9 +446,256 @@ func TestNodeUpdateNeverReplaces(t *testing.T) {
 	if lb.ID != id || len(lb.FloatingIPs) != 1 || len(members(lb.Pools[0])) != 1 {
 		t.Fatal(lb.ID, lb.FloatingIPs, members(lb.Pools[0]))
 	}
-	// The change is still pending, and made when the Service is reconciled.
+	wantRecreate(t, f, f.ensure(svc), id)
+}
+
+// wantRecreate is a refused setting: an error saying what to do, nothing gone.
+func wantRecreate(t *testing.T, f *fixture, err error, id string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "delete and recreate the Service") {
+		t.Fatal("got", err)
+	}
+	if f.only().ID != id || slices.Contains(f.api.Log, "DELETE /projects/"+fakeapi.Project+"/load-balancers/"+id) {
+		t.Fatal("deleted", f.api.Log)
+	}
+}
+
+func TestChangedSubnetIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.route()
+	svc := service(nil)
 	f.mustEnsure(svc)
-	if f.only().ID == id {
-		t.Fatal("not replaced")
+	id := f.only().ID
+	f.api.Lock()
+	f.api.Networks[0].Subnets = append(f.api.Networks[0].Subnets, manageit.Subnet{ID: "sub2", CIDR: "192.168.1.0/24", IPVersion: 4})
+	f.api.Routers[0].Subnets = append(f.api.Routers[0].Subnets, manageit.Subnet{ID: "sub2"})
+	f.api.Unlock()
+	f.p.loadBalancers.cloud = newAccess(t, f.api)
+	svc.Annotations = map[string]string{AnnotationSubnet: "sub2"}
+	wantRecreate(t, f, f.ensure(svc), id)
+	svc.Annotations = map[string]string{AnnotationSubnet: privateSub}
+	f.mustEnsure(svc)
+}
+
+// broken puts the only load balancer in a state a new one would be tried for.
+func broken(f *fixture, how string) {
+	f.api.Lock()
+	defer f.api.Unlock()
+	lb := f.api.LBs[0]
+	switch how {
+	case "failed":
+		lb.ProvisioningStatus = manageit.LoadBalancerError
+	case "without its public address":
+		lb.FloatingIPs = []manageit.FloatingIP{}
+	}
+}
+
+// The service controller hands a node sync the object it cached, which may
+// predate the status: nothing may be concluded from a missing address.
+func TestServedLoadBalancerIsNeverDeleted(t *testing.T) {
+	for _, how := range []string{"failed", "without its public address"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFixture(t)
+			f.mustEnsure(service(nil))
+			id := f.only().ID
+			broken(f, how)
+			time.Sleep(50 * time.Millisecond)
+			stale := service(nil)
+			if err := f.p.loadBalancers.UpdateLoadBalancer(context.Background(), clusterName, stale, f.nodes); err == nil {
+				t.Error("a node sync must report it")
+			}
+			if err := f.ensure(service(nil)); err == nil {
+				t.Error("expected an error")
+			}
+			if f.count() != 1 || f.only().ID != id || f.api.Count("DELETE", "/load-balancers/") != 0 {
+				t.Fatal("deleted", f.api.Log)
+			}
+		})
+	}
+}
+
+func TestNodeSyncDeletesNoDuplicate(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	f.api.Lock()
+	second := *f.api.LBs[0]
+	// One that a reconciliation would delete: never given out.
+	second.ID, second.CreatedAt, second.FloatingIPs = "newer", second.CreatedAt.Add(time.Hour), []manageit.FloatingIP{}
+	second.Description = strings.Replace(second.Description, "served=true", "served=false", 1)
+	f.api.LBs = append(f.api.LBs, &second)
+	f.api.Unlock()
+	if err := f.p.loadBalancers.UpdateLoadBalancer(context.Background(), clusterName, svc, f.nodes); err != nil {
+		t.Fatal(err)
+	}
+	if f.count() != 2 || f.api.Count("DELETE", "/load-balancers/") != 0 {
+		t.Fatal("deleted", f.api.Log)
+	}
+}
+
+func TestNodeSyncOnlyTouchesMembers(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	svc.Annotations = map[string]string{
+		annotationPrefix + "of-a-newer-version": "x",
+		AnnotationAlgorithm:                     "no-such",
+		AnnotationProxyProtocol:                 "v2",
+	}
+	before := len(f.api.Log)
+	if err := f.p.loadBalancers.UpdateLoadBalancer(context.Background(), clusterName, svc, f.nodes[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if got := members(f.only().Pools[0]); !maps.Equal(got, map[string]int{"192.168.0.11": 30080}) {
+		t.Fatal(got)
+	}
+	for _, line := range f.api.Log[before:] {
+		if !strings.HasPrefix(line, "GET ") && !strings.Contains(line, "/members") {
+			t.Fatal("changed something else:", line)
+		}
+	}
+}
+
+func TestInternalAddressIsAProxy(t *testing.T) {
+	f := newFixture(t)
+	svc := service(map[string]string{AnnotationInternal: "true"})
+	f.mustEnsure(svc)
+	mode := svc.Status.LoadBalancer.Ingress[0].IPMode
+	if mode == nil || *mode != v1.LoadBalancerIPModeProxy {
+		t.Fatal("kube-proxy would take the address as its own")
+	}
+}
+
+func TestNoCredit(t *testing.T) {
+	f := newFixture(t)
+	f.api.Faults = []*fakeapi.Fault{{Match: "POST /load-balancers", Status: 402}}
+	err := f.ensure(service(nil))
+	if !manageit.IsInsufficientCredit(err) || f.count() != 0 {
+		t.Fatal(err, f.count())
+	}
+	if n := f.api.Count("POST", "/load-balancers"); n != 1 {
+		t.Fatalf("asked %d times", n)
+	}
+}
+
+// The mark precedes the address, and survives a description rewritten by hand.
+func TestServedMark(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	if mark, ok := readTag(f.only().Description); !ok || !mark.served {
+		t.Fatal(f.only().Description)
+	}
+	f.api.Lock()
+	f.api.LBs[0].Description = "our web shop"
+	f.api.Unlock()
+	broken(f, "failed")
+	if err := f.ensure(service(nil)); err == nil || f.count() != 1 {
+		t.Fatal("deleted a load balancer of unknown history", err)
+	}
+}
+
+func TestOldFailedLoadBalancerIsLeft(t *testing.T) {
+	f := newFixture(t)
+	f.api.NoPublicIP = 1
+	if err := f.ensure(service(nil)); err == nil {
+		t.Fatal("expected the quota error")
+	}
+	f.api.Lock()
+	f.api.LBs[0].CreatedAt = time.Now().Add(-2 * maxReplaceAge)
+	f.api.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	if err := f.ensure(service(nil)); err == nil || f.api.Count("DELETE", "/load-balancers/") != 0 {
+		t.Fatal(err, f.api.Log)
+	}
+}
+
+// The service controller retries a failed node sync by reconciling the Service,
+// and does not sync the same nodes again: a refused setting must not leave the
+// members behind.
+func TestRefusedServiceStillGetsItsNodes(t *testing.T) {
+	refused := map[string]map[string]string{
+		"an unknown annotation": {annotationPrefix + "of-a-newer-version": "x"},
+		"a changed visibility":  {AnnotationInternal: "true"},
+	}
+	for name, annotations := range refused {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := service(nil)
+			f.mustEnsure(svc)
+			svc.Annotations = annotations
+			f.nodes = f.nodes[1:]
+			if err := f.ensure(svc); err == nil {
+				t.Fatal("expected the refusal")
+			}
+			if got := members(f.only().Pools[0]); !maps.Equal(got, map[string]int{"192.168.0.11": 30080}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestFailedLoadBalancerIsLookedAtAgain(t *testing.T) {
+	f := newFixture(t)
+	svc := service(nil)
+	f.mustEnsure(svc)
+	broken(f, "failed")
+	before := f.api.Count("PATCH", "/load-balancers/")
+	if err := f.p.loadBalancers.UpdateLoadBalancer(context.Background(), clusterName, svc, f.nodes); err == nil {
+		t.Fatal("expected an error")
+	}
+	if f.api.Count("PATCH", "/load-balancers/") != before+1 {
+		t.Fatal("a repair would never be seen")
+	}
+}
+
+// A node sync can still hold the Service as it was before a change.
+func TestOldServiceDoesNotBringBackAnOldPort(t *testing.T) {
+	f := newFixture(t)
+	old := service(nil)
+	f.mustEnsure(old)
+	now := old.DeepCopy()
+	now.Spec.Ports[0].NodePort = 31000
+	f.mustEnsure(now)
+	if err := f.p.loadBalancers.UpdateLoadBalancer(context.Background(), clusterName, old, f.nodes); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range members(f.only().Pools[0]) {
+		if port != 31000 {
+			t.Fatal(members(f.only().Pools[0]))
+		}
+	}
+}
+
+// What the API keeps refusing is reported, not repeated for ever.
+func TestPermanentRefusalsEnd(t *testing.T) {
+	tests := map[string]*fakeapi.Fault{
+		"not found on a change": {Match: "POST /members", Status: 404, Times: 1000},
+		"a list that is gone":   {Match: "GET /load-balancers", Status: 404, Times: 1000},
+		"a busy description":    {Match: "PATCH ", Status: 409, Times: 1000},
+	}
+	for name, fault := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			svc := service(nil)
+			f.mustEnsure(svc)
+			f.api.Lock()
+			f.api.LBs[0].Description = "rewritten by hand"
+			f.api.LBs[0].Pools[0].Members = f.api.LBs[0].Pools[0].Members[:1]
+			if name == "a busy description" {
+				f.api.LBs[0].Pools[0].Members = nil
+			}
+			f.api.Faults = []*fakeapi.Fault{fault}
+			f.api.Unlock()
+			before := len(f.api.Log)
+			_, err := f.p.loadBalancers.EnsureLoadBalancer(context.Background(), clusterName, svc, f.nodes)
+			var retry *cpapi.RetryError
+			if err == nil || errors.As(err, &retry) {
+				t.Fatal("got", err)
+			}
+			if n := len(f.api.Log) - before; n > 60 {
+				t.Fatalf("%d requests", n)
+			}
+		})
 	}
 }

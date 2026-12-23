@@ -182,3 +182,17 @@ func subnetContains(subnet manageit.Subnet, address netip.Addr) bool {
 	prefix, err := netip.ParsePrefix(subnet.CIDR)
 	return err == nil && prefix.Contains(address)
 }
+
+// memberWish is all a node update goes by. Nothing else about the Service can
+// stop its members being brought up to date, an annotation this version does
+// not know included.
+func memberWish(service *v1.Service) *wish {
+	w := &wish{memberSubnet: strings.TrimSpace(service.Annotations[AnnotationMemberSubnet])}
+	for _, p := range service.Spec.Ports {
+		protocol := cmp.Or(p.Protocol, v1.ProtocolTCP)
+		if (protocol == v1.ProtocolTCP || protocol == v1.ProtocolUDP) && p.NodePort != 0 {
+			w.ports = append(w.ports, portWish{protocol: string(protocol), port: int(p.Port), nodePort: int(p.NodePort)})
+		}
+	}
+	return w
+}

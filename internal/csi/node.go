@@ -150,7 +150,7 @@ func (n *Node) device(ctx context.Context, serial string) (string, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return "", status.Errorf(codes.Unavailable, "the disk with serial %s has not appeared", serial)
+			return "", status.Errorf(codes.Unavailable, "no disk that tells the serial %s has appeared", serial)
 		case <-time.After(200 * time.Millisecond):
 		}
 	}

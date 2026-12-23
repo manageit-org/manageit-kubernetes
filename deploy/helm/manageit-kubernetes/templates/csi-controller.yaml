@@ -140,7 +140,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: csi
-          image: "{{ .Values.images.csi.repository }}:{{ .Values.images.csi.tag | default .Chart.AppVersion }}"
+          image: "{{ required "images.csi.repository is required" .Values.images.csi.repository }}:{{ .Values.images.csi.tag | default .Chart.AppVersion }}"
           args:
             - --mode=controller
             - --endpoint=unix:///csi/csi.sock

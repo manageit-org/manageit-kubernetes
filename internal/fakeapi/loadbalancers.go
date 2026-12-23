@@ -164,6 +164,9 @@ func (s *Server) createLoadBalancer(body []byte) (int, any) {
 		}
 		lb.Listeners = append(lb.Listeners, listener)
 	}
+	if req.Subnet != "" {
+		lb.VIPSubnet = &manageit.Ref{ID: req.Subnet}
+	}
 	s.LBs = append(s.LBs, lb)
 	s.Subnets[id] = req.Subnet
 	if req.IPv4 {

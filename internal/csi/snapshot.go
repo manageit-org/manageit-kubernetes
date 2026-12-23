@@ -95,7 +95,7 @@ func (s *Controller) CreateSnapshot(ctx context.Context, req *spec.CreateSnapsho
 
 	for snapshot.Status == manageit.SnapshotCreating {
 		since := time.Now()
-		if err := cloud.Sleep(ctx, s.cloud.Poll); err != nil {
+		if err := cloud.Sleep(ctx, s.snapshotPoll()); err != nil {
 			return nil, status.Errorf(codes.Aborted, "snapshot %s is still being made", snapshot.ID)
 		}
 		next, err := s.snapshot(ctx, snapshot.ID, since)
@@ -192,3 +192,7 @@ func (s *Controller) ListSnapshots(ctx context.Context, req *spec.ListSnapshotsR
 	}
 	return response, nil
 }
+
+// snapshotPoll is how often a snapshot being made is asked about. It takes
+// minutes to hours, and requests are scarce: some 20 seconds.
+func (s *Controller) snapshotPoll() time.Duration { return 7 * s.cloud.Poll }

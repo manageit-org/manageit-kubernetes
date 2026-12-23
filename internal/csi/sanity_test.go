@@ -14,11 +14,12 @@ import (
 // and a fake operating system.
 func TestSanity(t *testing.T) {
 	api := newAPI(t)
+	sysBlock := t.TempDir()
 	driver, err := New(Options{
 		Cloud: newCloud(t, api),
 		Node: &NodeOptions{
-			ID: nodeA, Host: newFakeHost(), DevRoot: devices(t, api, "srvA"),
-			SysBlock: t.TempDir(), DeviceWait: 2 * time.Second,
+			ID: nodeA, Host: newFakeHost(), DevRoot: devices(t, api, "srvA", sysBlock),
+			SysBlock: sysBlock, DeviceWait: 2 * time.Second,
 		},
 	})
 	if err != nil {

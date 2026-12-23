@@ -22,12 +22,13 @@ See [docs/install.md](docs/install.md). In short, with kubelets started with
 ```sh
 helm install manageit deploy/helm/manageit-kubernetes --namespace kube-system \
   --set token="$MANAGEIT_TOKEN" --set projectId="$MANAGEIT_PROJECT" \
-  --set clusterName=my-cluster
+  --set clusterName=my-cluster \
+  --set images.ccm.repository=registry.example.com/manageit-cloud-controller-manager \
+  --set images.csi.repository=registry.example.com/manageit-csi
 ```
 
 No images are published from this repository. Build them and push them to a
-registry of your own (`make images`), then set `images.ccm.repository` and
-`images.csi.repository`.
+registry of your own (`make images`) and name it as above.
 
 ## Development
 

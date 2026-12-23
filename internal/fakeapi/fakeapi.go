@@ -268,6 +268,11 @@ func (s *Server) route(method string, parts []string, r *http.Request, body []by
 		return http.StatusOK, manageit.Project{ID: Project, Name: "test"}
 	}
 	rest := parts[3:]
+	if method != http.MethodGet && method != http.MethodDelete {
+		if unknown := unknownField(method, parts[2:], body); unknown != "" {
+			return http.StatusUnprocessableEntity, "The API does not know " + unknown + "."
+		}
+	}
 	switch parts[2] {
 	case "servers":
 		if len(rest) == 0 {
@@ -374,6 +379,7 @@ func (s *Server) volumes(method string, rest []string, body []byte) (int, any) {
 			return http.StatusConflict, "The volume is not attached to a server."
 		}
 		was := v.Status
+		server := v.Server
 		v.Server, v.Status = nil, manageit.VolumeDetaching
 		failed := s.FailDetach > 0 && was == manageit.VolumeInUse
 		if failed {
@@ -382,7 +388,8 @@ func (s *Server) volumes(method string, rest []string, body []byte) (int, any) {
 		s.later(v.ID, func() {
 			v.Status = manageit.VolumeAvailable
 			if failed {
-				v.Status = manageit.VolumeInUse
+				// The API gives the volume its server back.
+				v.Status, v.Server = manageit.VolumeInUse, server
 			}
 		})
 		return http.StatusOK, v

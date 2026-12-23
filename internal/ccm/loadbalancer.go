@@ -22,8 +22,12 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// How often a load balancer that does not come up is replaced.
-const maxRecreates = 3
+// How often a load balancer that does not come up is replaced, and how old it
+// may be for that.
+const (
+	maxRecreates  = 3
+	maxReplaceAge = time.Hour
+)
 
 // How old the lists of networks and routers may be.
 const networkListAge = time.Minute
@@ -38,7 +42,9 @@ type loadBalancers struct {
 	// seen is when a load balancer was first found changing.
 	seen      map[string]time.Time
 	recreated map[string]int
-	replaced  map[string]bool
+	// ports are what the last reconciliation of a Service asked for. A node
+	// update can be holding an older Service than that.
+	ports map[string][]portWish
 }
 
 var _ cloudprovider.LoadBalancer = (*loadBalancers)(nil)
@@ -90,17 +96,17 @@ func (l *loadBalancers) GetLoadBalancer(ctx context.Context, cluster string, ser
 
 // EnsureLoadBalancer brings the load balancer of a Service to what it asks.
 func (l *loadBalancers) EnsureLoadBalancer(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
-	return l.reconcile(ctx, cluster, service, nodes, true)
+	return l.reconcile(ctx, cluster, service, nodes)
 }
 
-// UpdateLoadBalancer brings the members up to date. It never creates a load
-// balancer: it is also called for Services that are being deleted.
+// UpdateLoadBalancer brings the members up to date. It never creates or deletes
+// a load balancer: it is given the service controller's cached Service, which
+// may be older than its status, and is also called for Services being deleted.
 func (l *loadBalancers) UpdateLoadBalancer(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node) error {
 	if service.DeletionTimestamp != nil {
 		return nil
 	}
-	_, err := l.reconcile(ctx, cluster, service, nodes, false)
-	return err
+	return l.updateMembers(ctx, cluster, service, nodes)
 }
 
 // EnsureLoadBalancerDeleted deletes the Service's load balancer. The API
@@ -122,6 +128,7 @@ func (l *loadBalancers) EnsureLoadBalancerDeleted(ctx context.Context, cluster s
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.recreated, string(service.UID))
+	delete(l.ports, string(service.UID))
 	return nil
 }
 
@@ -162,28 +169,28 @@ func (l *loadBalancers) poke(ctx context.Context, lb *manageit.LoadBalancer, des
 	return err
 }
 
-// hasServed reports whether the Service has an address from the load balancer
-// there is now, rather than none or one from a load balancer just replaced.
-func (l *loadBalancers) hasServed(service *v1.Service) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(service.Status.LoadBalancer.Ingress) > 0 && !l.replaced[string(service.UID)]
+// neverServed reports that the load balancer's address was never given out, as
+// far as the API can tell. Without the mark that cannot be told.
+func neverServed(lb *manageit.LoadBalancer) bool {
+	mark, ok := readTag(lb.Description)
+	bound := slices.ContainsFunc(lb.FloatingIPs, func(ip manageit.FloatingIP) bool { return ip.FixedIPAddress != "" })
+	return ok && !mark.served && (mark.internal || !bound)
 }
 
-func settling(lb *manageit.LoadBalancer) bool {
-	return lb.ProvisioningStatus != manageit.LoadBalancerActive && lb.ProvisioningStatus != manageit.LoadBalancerError
-}
-
-// replaceFailed deletes a load balancer that never served, to be made again.
+// replaceFailed deletes a load balancer that did not come up, to be made again.
 func (l *loadBalancers) replaceFailed(ctx context.Context, service *v1.Service, lb *manageit.LoadBalancer, why string) error {
-	if l.hasServed(service) {
-		return fmt.Errorf("load balancer %s %s; it has served the Service, so it is not replaced: fix it, or delete the Service", lb.ID, why)
+	if len(service.Status.LoadBalancer.Ingress) > 0 || !neverServed(lb) || time.Since(lb.CreatedAt) > maxReplaceAge {
+		// Have the API look again, in case it has been repaired.
+		if err := l.poke(ctx, lb, lb.Description); err != nil {
+			return err
+		}
+		return fmt.Errorf("load balancer %s %s; it may have served, so it is not replaced: have it repaired, or delete and recreate the Service", lb.ID, why)
 	}
 	l.mu.Lock()
 	count := l.recreated[string(service.UID)]
 	l.mu.Unlock()
 	if count >= maxRecreates {
-		return fmt.Errorf("load balancer %s %s after %d attempts: check the project's public address quota and balance, then delete the Service and create it again", lb.ID, why, count)
+		return fmt.Errorf("load balancer %s %s after %d attempts: check the project's public address quota and balance, then delete and recreate the Service", lb.ID, why, count)
 	}
 	l.recorder.Eventf(service, v1.EventTypeWarning, "ReplacingLoadBalancer", "The load balancer %s; replacing it", why)
 	if err := l.delete(ctx, lb.ID); err != nil {
@@ -195,169 +202,209 @@ func (l *loadBalancers) replaceFailed(ctx context.Context, service *v1.Service, 
 	return nil
 }
 
-// reconcile makes one change at a time, waiting for the load balancer between
-// them, until nothing differs or its time is up.
-func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node, create bool) (*v1.LoadBalancerStatus, error) {
+// until repeats step, waiting between, until it is done or the time is up. A
+// step makes at most one change.
+func (l *loadBalancers) until(ctx context.Context, step func() (done bool, waitingFor string, err error)) error {
+	deadline := time.Now().Add(l.opts.Budget)
+	busy := 0
+	for {
+		done, waitingFor, err := step()
+		switch {
+		case manageit.IsConflict(err), manageit.IsNotFound(err):
+			// Busy or just gone, unless it goes on: do not repeat that forever.
+			if busy++; busy > 10 {
+				return err
+			}
+			waitingFor = err.Error()
+		case err != nil:
+			return err
+		case done:
+			return nil
+		default:
+			busy = 0
+		}
+		if time.Now().After(deadline) {
+			return cpapi.NewRetryError("still waiting: "+waitingFor, l.cloud.Poll)
+		}
+		if err := cloud.Sleep(ctx, l.cloud.Poll); err != nil {
+			return err
+		}
+	}
+}
+
+// reconcile creates the load balancer, or changes it until nothing differs.
+func (l *loadBalancers) reconcile(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node) (*v1.LoadBalancerStatus, error) {
+	defer l.lock(service)()
+	l.mu.Lock()
+	l.ports[string(service.UID)] = memberWish(service).ports
+	l.mu.Unlock()
+
+	// A refused setting must not hold the members back: the service controller
+	// retries a failed node update by coming here, and only here.
+	refused := func(refusal error) error {
+		if err := l.syncMembers(ctx, cluster, service, nodes); err != nil {
+			// Not wrapped: the refusal decides how this is retried.
+			return fmt.Errorf("%w; updating the members also failed: %v", refusal, err)
+		}
+		return refusal
+	}
 	w, err := parse(service)
 	if err != nil {
-		return nil, err
+		return nil, refused(err)
 	}
-	defer l.lock(service)()
 
 	backends, err := l.backends(ctx, w, nodes)
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(l.opts.Budget)
-	waitingFor := "the load balancer"
-	busy := 0
-
-	for {
+	var result *v1.LoadBalancerStatus
+	err = l.until(ctx, func() (bool, string, error) {
 		found, err := l.find(ctx, cluster, service)
 		if err != nil {
-			return nil, err
+			return false, "", err
 		}
-		lb, err := l.choose(ctx, cluster, service, found)
-		if err != nil {
-			return nil, err
+		if len(found) == 0 {
+			return false, "the load balancer", l.create(ctx, cluster, service, w, backends)
 		}
-		if lb == nil {
-			if !create {
-				return nil, nil
-			}
-			if err := l.create(ctx, cluster, service, w, backends); err != nil {
-				if !manageit.IsConflict(err) {
-					return nil, fmt.Errorf("creating the load balancer: %w", err)
-				}
-				waitingFor = err.Error()
-			}
-		} else {
-			done, change, err := l.step(ctx, cluster, service, w, backends, lb, create)
-			switch {
-			case manageit.IsConflict(err):
-				// Busy, or permanently refused: do not repeat it forever.
-				if busy++; busy > 10 {
-					return nil, err
-				}
-				waitingFor = err.Error()
-			case manageit.IsNotFound(err):
-			case err != nil:
-				return nil, err
-			case done:
-				l.mu.Lock()
-				delete(l.recreated, string(service.UID))
-				delete(l.replaced, string(service.UID))
-				l.mu.Unlock()
-				return status(lb, w), nil
-			default:
-				busy, waitingFor = 0, change
-			}
+		lb := l.choose(service, found)
+		if err := l.removeDuplicates(ctx, cluster, service, found); err != nil {
+			return false, "", err
 		}
-		if time.Now().After(deadline) {
-			return nil, cpapi.NewRetryError("still waiting: "+waitingFor, l.cloud.Poll)
+		done, waitingFor, err := l.step(ctx, cluster, service, w, backends, lb)
+		if done && err == nil {
+			l.mu.Lock()
+			delete(l.recreated, string(service.UID))
+			l.mu.Unlock()
+			result = status(lb, w)
 		}
-		if err := cloud.Sleep(ctx, l.cloud.Poll); err != nil {
-			return nil, err
-		}
+		return done, waitingFor, err
+	})
+	var recreation *recreationError
+	if errors.As(err, &recreation) {
+		return nil, refused(err)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
-// choose picks the load balancer to keep and removes exact duplicates.
-func (l *loadBalancers) choose(ctx context.Context, cluster string, service *v1.Service, found []manageit.LoadBalancer) (*manageit.LoadBalancer, error) {
-	if len(found) == 0 {
-		return nil, nil
+// updateMembers brings the members of the pools there are up to date, and
+// changes nothing else.
+func (l *loadBalancers) updateMembers(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node) error {
+	defer l.lock(service)()
+	return l.syncMembers(ctx, cluster, service, nodes)
+}
+
+// syncMembers is updateMembers for a caller that holds the Service's lock.
+func (l *loadBalancers) syncMembers(ctx context.Context, cluster string, service *v1.Service, nodes []*v1.Node) error {
+	w := memberWish(service)
+	l.mu.Lock()
+	if ports, ok := l.ports[string(service.UID)]; ok {
+		w.ports = ports
 	}
-	slices.SortFunc(found, func(a, b manageit.LoadBalancer) int {
-		serves := func(lb manageit.LoadBalancer) bool {
-			for _, ingress := range service.Status.LoadBalancer.Ingress {
-				if ingress.IP == lb.VIPAddress || slices.ContainsFunc(lb.FloatingIPs, func(ip manageit.FloatingIP) bool { return ip.Address == ingress.IP }) {
-					return true
-				}
-			}
-			return false
+	l.mu.Unlock()
+
+	backends, err := l.backends(ctx, w, nodes)
+	if err != nil {
+		return err
+	}
+	return l.until(ctx, func() (bool, string, error) {
+		found, err := l.find(ctx, cluster, service)
+		if err != nil || len(found) == 0 {
+			return err == nil, "", err
 		}
-		switch {
-		case serves(a) != serves(b):
-			if serves(a) {
-				return -1
+		lb := l.choose(service, found)
+		switch lb.ProvisioningStatus {
+		case manageit.LoadBalancerPendingDelete, manageit.LoadBalancerDeleted:
+			return true, "", nil
+		case manageit.LoadBalancerError:
+			// Have the API look again, in case it has been repaired.
+			if err := l.poke(ctx, lb, lb.Description); err != nil {
+				return false, "", err
 			}
+			return false, "", fmt.Errorf("load balancer %s has failed: its members are not updated", lb.ID)
+		case manageit.LoadBalancerActive:
+		default:
+			waitingFor := "the load balancer to leave " + string(lb.ProvisioningStatus)
+			if l.pendingFor(lb.ID, true) > l.opts.StuckAfter {
+				return false, waitingFor, l.poke(ctx, lb, lb.Description)
+			}
+			return false, waitingFor, nil
+		}
+		l.pendingFor(lb.ID, false)
+		for _, p := range w.ports {
+			name := Name(cluster, service) + "-" + p.key()
+			i := slices.IndexFunc(lb.Pools, func(pool manageit.Pool) bool { return pool.Name == name })
+			if i < 0 {
+				continue
+			}
+			if next := l.memberChange(ctx, lb, lb.Pools[i], p, backends); next != nil {
+				klog.InfoS("changing load balancer", "loadBalancer", lb.ID, "change", next.what)
+				return false, next.what, next.apply()
+			}
+		}
+		if mark, ok := readTag(lb.Description); ok && !mark.internal && len(lb.FloatingIPs) == 0 {
+			return false, "", fmt.Errorf("load balancer %s has no public address", lb.ID)
+		}
+		return true, "", nil
+	})
+}
+
+// choose picks the load balancer that is the Service's: the one holding its
+// address, else one that has served, else the oldest. It orders found so.
+func (l *loadBalancers) choose(service *v1.Service, found []manageit.LoadBalancer) *manageit.LoadBalancer {
+	rank := func(lb manageit.LoadBalancer) int {
+		for _, ingress := range service.Status.LoadBalancer.Ingress {
+			if ingress.IP == lb.VIPAddress || slices.ContainsFunc(lb.FloatingIPs, func(ip manageit.FloatingIP) bool { return ip.Address == ingress.IP }) {
+				return 0
+			}
+		}
+		if !neverServed(&lb) {
 			return 1
 		}
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
+		return 2
+	}
+	slices.SortFunc(found, func(a, b manageit.LoadBalancer) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
 	})
+	return &found[0]
+}
+
+// removeDuplicates deletes the further load balancers of a Service that this
+// controller made and never gave out. found is as ordered by choose.
+func (l *loadBalancers) removeDuplicates(ctx context.Context, cluster string, service *v1.Service, found []manageit.LoadBalancer) error {
 	for _, extra := range found[1:] {
-		if extra.Name != Name(cluster, service) || !tagged(extra.Description, cluster, service) {
-			return nil, fmt.Errorf("load balancers %s and %s both claim this Service: delete one", found[0].ID, extra.ID)
+		if extra.Name != Name(cluster, service) || !tagged(extra.Description, cluster, service) || !neverServed(&extra) {
+			return fmt.Errorf("load balancers %s and %s both claim this Service: delete one", found[0].ID, extra.ID)
 		}
 		if err := l.delete(ctx, extra.ID); err != nil && !manageit.IsConflict(err) {
-			return nil, err
+			return err
 		}
 	}
-	return &found[0], nil
+	return nil
 }
 
 // step looks at an existing load balancer and does the next thing about it. It
 // is done when nothing is left to do, and otherwise says what it waits for.
-// Only mayReplace lets it delete one for a setting that changed.
-func (l *loadBalancers) step(ctx context.Context, cluster string, service *v1.Service, w *wish, backends []backend, lb *manageit.LoadBalancer, mayReplace bool) (bool, string, error) {
+func (l *loadBalancers) step(ctx context.Context, cluster string, service *v1.Service, w *wish, backends []backend, lb *manageit.LoadBalancer) (bool, string, error) {
 	switch lb.ProvisioningStatus {
 	case manageit.LoadBalancerPendingDelete, manageit.LoadBalancerDeleted:
 		return false, "the old load balancer to go", nil
 	}
 
-	recorded, hasTag := readTag(lb.Description)
-	if !hasTag {
-		recorded = tag{internal: len(lb.FloatingIPs) == 0}
+	// Without the mark, assume the worst: that it has served.
+	mark, marked := readTag(lb.Description)
+	if !marked {
+		mark = tag{internal: len(lb.FloatingIPs) == 0, served: true}
 	}
-
-	// Explicit changes that the API cannot make in place.
-	was := recorded
-	replace := w.internal != recorded.internal
-	if !hasTag {
-		replace = w.internal && len(lb.FloatingIPs) > 0
-	}
-	if w.subnet != "" || w.network != "" {
-		subnet, err := l.annotatedSubnet(ctx, w)
-		if err != nil {
-			return false, "", err
-		}
-		replace = replace || (hasTag && recorded.subnet != subnet)
-		recorded.subnet = subnet
-	}
-	if replace && !mayReplace {
-		// A node update keeps the members of what is there up to date.
-		kept := *w
-		kept.internal, kept.subnet, kept.network = was.internal, "", ""
-		w, recorded, replace = &kept, was, false
-	}
-	if replace {
-		// Nothing is deleted unless its successor can be ordered.
-		if _, err := l.plan(ctx, cmp.Or(w.plan, l.opts.DefaultPlan)); err != nil {
-			return false, "", err
-		}
-		if _, err := l.vipSubnet(ctx, w, backends); err != nil {
-			return false, "", err
-		}
-		// Deleting releases the address even if the platform then says busy.
-		if settling(lb) && len(lb.FloatingIPs) > 0 && l.pendingFor(lb.ID, true) <= l.opts.StuckAfter {
-			return false, "the load balancer to settle before it is replaced", nil
-		}
-		l.mu.Lock()
-		l.replaced[string(service.UID)] = true
-		l.mu.Unlock()
-		l.recorder.Event(service, v1.EventTypeWarning, "ReplacingLoadBalancer", "The visibility or subnet changed: replacing the load balancer, its address changes")
-		return false, "the load balancer to be replaced", l.delete(ctx, lb.ID)
+	if err := l.refuseRecreation(ctx, service, w, mark, marked, lb); err != nil {
+		return false, "", err
 	}
 
 	noAddress := !w.internal && len(lb.FloatingIPs) == 0 && time.Since(lb.CreatedAt) > l.opts.StuckAfter
 	switch {
 	case lb.ProvisioningStatus == manageit.LoadBalancerError:
-		if l.hasServed(service) {
-			// Have the API look again, in case it has been repaired.
-			if err := l.poke(ctx, lb, lb.Description); err != nil {
-				return false, "", err
-			}
-		}
 		return false, "a new load balancer", l.replaceFailed(ctx, service, lb, "failed")
 	case noAddress:
 		return false, "a load balancer with a public address", l.replaceFailed(ctx, service, lb, "has no public address")
@@ -383,11 +430,6 @@ func (l *loadBalancers) step(ctx context.Context, cluster string, service *v1.Se
 		return false, change.what, change.apply()
 	}
 
-	if description := describe(cluster, service, tag{internal: w.internal, subnet: recorded.subnet}); hasTag && lb.Description != description {
-		return false, "the description", l.poke(ctx, lb, description)
-	} else if !hasTag && !tagged(lb.Description, cluster, service) {
-		return false, "the description", l.poke(ctx, lb, description)
-	}
 	// The address is allocated first and bound once the load balancer is up.
 	if !w.internal && lb.FloatingIPs[0].FixedIPAddress == "" {
 		if l.pendingFor(lb.ID+"/address", true) > l.opts.StuckAfter/6 {
@@ -396,7 +438,61 @@ func (l *loadBalancers) step(ctx context.Context, cluster string, service *v1.Se
 		}
 		return false, "the public address to be bound", nil
 	}
+	// The mark is in place before the address is given out. A refusal to write it
+	// is returned, so that it is counted.
+	if description := describe(cluster, service, tag{internal: w.internal, served: true}); lb.Description != description {
+		_, err := l.cloud.API.LoadBalancers.Update(ctx, l.cloud.Project, lb.ID, manageit.LoadBalancerUpdateRequest{Description: &description})
+		return false, "the description", err
+	}
 	return true, "", nil
+}
+
+// recreationError is a changed setting that needs another load balancer.
+type recreationError struct{ annotation, loadBalancer string }
+
+func (e *recreationError) Error() string {
+	return fmt.Sprintf("%s cannot be changed on load balancer %s: restore it, or delete and recreate the Service, which gives it a new address", e.annotation, e.loadBalancer)
+}
+
+// refuseRecreation refuses a setting that only another load balancer could
+// have. Replacing it would release the address for good, and the new one may be
+// refused, so that is left to whoever owns the Service.
+func (l *loadBalancers) refuseRecreation(ctx context.Context, service *v1.Service, w *wish, mark tag, marked bool, lb *manageit.LoadBalancer) error {
+	changed := ""
+	if w.internal != mark.internal && (marked || w.internal) {
+		changed = AnnotationInternal
+	}
+	vip := ""
+	if lb.VIPSubnet != nil {
+		vip = lb.VIPSubnet.ID
+	}
+	switch {
+	case w.subnet != "":
+		subnet, err := l.annotatedSubnet(ctx, w)
+		if err != nil {
+			return err
+		}
+		if subnet != vip {
+			changed = AnnotationSubnet
+		}
+	case w.network != "":
+		if _, err := l.annotatedSubnet(ctx, w); err != nil {
+			return err
+		}
+		_, networkOf, err := l.subnets(ctx)
+		if err != nil {
+			return err
+		}
+		if networkOf[vip] != w.network {
+			changed = AnnotationNetwork
+		}
+	}
+	if changed == "" {
+		return nil
+	}
+	err := &recreationError{annotation: changed, loadBalancer: lb.ID}
+	l.recorder.Event(service, v1.EventTypeWarning, "RecreationNeeded", err.Error())
+	return err
 }
 
 func status(lb *manageit.LoadBalancer, w *wish) *v1.LoadBalancerStatus {
@@ -411,9 +507,10 @@ func status(lb *manageit.LoadBalancer, w *wish) *v1.LoadBalancerStatus {
 		return &v1.LoadBalancerStatus{}
 	}
 	ingress := v1.LoadBalancerIngress{IP: address}
-	if w.proxyProtocol != "" {
-		// Cluster traffic must go through the load balancer too, or it arrives
-		// without the PROXY header.
+	if w.internal || w.proxyProtocol != "" {
+		// Otherwise kube-proxy takes the address as a node's own: the load
+		// balancer's private address would be bound on every node, and cluster
+		// traffic would skip the load balancer and its PROXY header.
 		mode := v1.LoadBalancerIPModeProxy
 		ingress.IPMode = &mode
 	}
@@ -633,7 +730,7 @@ func (l *loadBalancers) create(ctx context.Context, cluster string, service *v1.
 	name := Name(cluster, service)
 	request := manageit.LoadBalancerCreateRequest{
 		Name:        name,
-		Description: describe(cluster, service, tag{internal: w.internal, subnet: subnet}),
+		Description: describe(cluster, service, tag{internal: w.internal}),
 		Subnet:      subnet,
 		Flavor:      plan.ID,
 		IPv4:        !w.internal,

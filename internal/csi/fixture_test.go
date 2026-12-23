@@ -212,7 +212,7 @@ func (h *fakeHost) Stats(path string) (Stats, error) {
 
 // devices keeps a fake /dev in step with what the API says is attached to the
 // node.
-func devices(t *testing.T, api *fakeapi.Server, server string) string {
+func devices(t *testing.T, api *fakeapi.Server, server, sysBlock string) string {
 	t.Helper()
 	root := t.TempDir()
 	byID := filepath.Join(root, "disk", "by-id")
@@ -230,10 +230,20 @@ func devices(t *testing.T, api *fakeapi.Server, server string) string {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 		if err == nil {
 			err = errors.Join(f.Truncate(int64(v.Size)*giB), f.Close())
+			writeSerial(t, sysBlock, filepath.Base(path), v.Serial)
 		}
 		if err != nil {
 			t.Error(err)
 		}
 	}
 	return root
+}
+
+// writeSerial stands in for what a virtio disk tells under /sys/class/block.
+func writeSerial(t *testing.T, sysBlock, device, serial string) {
+	t.Helper()
+	dir := filepath.Join(sysBlock, device)
+	if err := errors.Join(os.MkdirAll(dir, 0o750), os.WriteFile(filepath.Join(dir, "serial"), []byte(serial), 0o600)); err != nil {
+		t.Error(err)
+	}
 }

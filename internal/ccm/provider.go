@@ -52,7 +52,7 @@ func New(c *cloud.Cloud, opts Options) *Provider {
 		instances: i,
 		loadBalancers: &loadBalancers{
 			cloud: c, opts: opts, recorder: &record.FakeRecorder{},
-			locks: map[string]*sync.Mutex{}, seen: map[string]time.Time{}, recreated: map[string]int{}, replaced: map[string]bool{},
+			locks: map[string]*sync.Mutex{}, seen: map[string]time.Time{}, recreated: map[string]int{}, ports: map[string][]portWish{},
 		},
 	}
 }

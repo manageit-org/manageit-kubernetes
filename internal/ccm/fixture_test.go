@@ -60,14 +60,7 @@ func newFixture(t *testing.T) *fixture {
 		})
 	}
 
-	access, err := cloud.New(cloud.Config{
-		Token: fakeapi.Token, Project: fakeapi.Project, BaseURL: api.URL,
-		RequestsPerMinute: -1, PollInterval: time.Millisecond,
-		Options: []manageit.Option{manageit.WithRetryPolicy(manageit.RetryPolicy{BaseDelay: time.Millisecond, MaxAttempts: 2})},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	access := newAccess(t, api)
 	f.p = New(access, Options{Budget: 3 * time.Second, StuckAfter: 40 * time.Millisecond})
 	return f
 }
@@ -147,4 +140,17 @@ func members(pool manageit.Pool) map[string]int {
 		found[m.Address] = m.ProtocolPort
 	}
 	return found
+}
+
+func newAccess(t *testing.T, api *fakeapi.Server) *cloud.Cloud {
+	t.Helper()
+	access, err := cloud.New(cloud.Config{
+		Token: fakeapi.Token, Project: fakeapi.Project, BaseURL: api.URL,
+		RequestsPerMinute: -1, PollInterval: time.Millisecond,
+		Options: []manageit.Option{manageit.WithRetryPolicy(manageit.RetryPolicy{BaseDelay: time.Millisecond, MaxAttempts: 2})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return access
 }

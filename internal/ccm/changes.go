@@ -91,22 +91,8 @@ func (l *loadBalancers) nextChange(ctx context.Context, name string, w *wish, ba
 			}}, nil
 		}
 
-		// Members are added before stale ones go, so the pool never empties.
-		for _, b := range backends {
-			if !slices.ContainsFunc(pool.Members, func(m manageit.Member) bool { return m.Address == b.address && m.ProtocolPort == p.nodePort }) {
-				return &change{"adding member " + b.name + " to " + child, func() error {
-					_, err := api.Members.Create(ctx, project, lb.ID, pool.ID, manageit.MemberCreateRequest{Name: b.name, Address: b.address, ProtocolPort: p.nodePort, Subnet: b.subnet})
-					return err
-				}}, nil
-			}
-		}
-		// With no node at all the members stay: the checks take care of them.
-		for _, member := range pool.Members {
-			if len(backends) > 0 && (member.ProtocolPort != p.nodePort || !slices.ContainsFunc(backends, func(b backend) bool { return b.address == member.Address })) {
-				return &change{"removing member " + member.Address + " from " + child, func() error {
-					return api.Members.Delete(ctx, project, lb.ID, pool.ID, member.ID)
-				}}, nil
-			}
+		if next := l.memberChange(ctx, lb, pool, p, backends); next != nil {
+			return next, nil
 		}
 
 		switch monitor := pool.HealthMonitor; {
@@ -133,4 +119,28 @@ func (l *loadBalancers) nextChange(ctx context.Context, name string, w *wish, ba
 		}
 	}
 	return nil, nil
+}
+
+// memberChange returns the first difference between the pool's members and the
+// nodes, or nil.
+func (l *loadBalancers) memberChange(ctx context.Context, lb *manageit.LoadBalancer, pool manageit.Pool, p portWish, backends []backend) *change {
+	api, project := l.cloud.API, l.cloud.Project
+	// Members are added before stale ones go, so the pool never empties.
+	for _, b := range backends {
+		if !slices.ContainsFunc(pool.Members, func(m manageit.Member) bool { return m.Address == b.address && m.ProtocolPort == p.nodePort }) {
+			return &change{"adding member " + b.name + " to " + pool.Name, func() error {
+				_, err := api.Members.Create(ctx, project, lb.ID, pool.ID, manageit.MemberCreateRequest{Name: b.name, Address: b.address, ProtocolPort: p.nodePort, Subnet: b.subnet})
+				return err
+			}}
+		}
+	}
+	// With no node at all the members stay: the checks take care of them.
+	for _, member := range pool.Members {
+		if len(backends) > 0 && (member.ProtocolPort != p.nodePort || !slices.ContainsFunc(backends, func(b backend) bool { return b.address == member.Address })) {
+			return &change{"removing member " + member.Address + " from " + pool.Name, func() error {
+				return api.Members.Delete(ctx, project, lb.ID, pool.ID, member.ID)
+			}}
+		}
+	}
+	return nil
 }

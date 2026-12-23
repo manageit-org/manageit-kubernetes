@@ -3,7 +3,9 @@ HELM ?= helm
 VERSION ?= 0.1.0
 CHART := deploy/helm/manageit-kubernetes
 CLIENT ?= ../manageit-cloud-go
-RENDER := $(HELM) template manageit $(CHART) --namespace kube-system --set existingSecret=manageit
+# The plain manifests name no registry: whoever applies them puts theirs.
+RENDER := $(HELM) template manageit $(CHART) --namespace kube-system --set existingSecret=manageit \
+	--set images.ccm.repository=REGISTRY/manageit-cloud-controller-manager --set images.csi.repository=REGISTRY/manageit-csi
 
 .PHONY: build test lint manifests images host-test
 
@@ -21,7 +23,7 @@ lint:
 
 # The plain manifests are rendered from the chart. Edit the chart, not them.
 manifests:
-	$(HELM) lint $(CHART) --set existingSecret=manageit
+	$(HELM) lint $(CHART) --set existingSecret=manageit --set images.ccm.repository=r --set images.csi.repository=r
 	$(RENDER) > deploy/manifests/manageit.yaml
 	$(RENDER) --set snapshots.enabled=true > deploy/manifests/manageit-with-snapshots.yaml
 

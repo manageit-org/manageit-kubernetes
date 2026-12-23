@@ -524,10 +524,11 @@ func (s *Controller) ControllerUnpublishVolume(ctx context.Context, req *spec.Co
 				switch {
 				case manageit.IsNotFound(err):
 					return done, nil
-				case err != nil && !manageit.IsConflict(err):
+				case err != nil:
+					// A refusal is not repeated here: the caller backs off.
 					return nil, apiError(err, "detaching volume "+id)
 				}
-				asked = err == nil
+				asked = true
 			}
 		}
 		if volume, err = s.next(ctx, id); err != nil {

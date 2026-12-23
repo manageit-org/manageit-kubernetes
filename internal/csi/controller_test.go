@@ -1,7 +1,8 @@
 package csi
 
 import (
-	"context"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -249,11 +250,23 @@ func TestUnpublish(t *testing.T) {
 		}
 	})
 
-	t.Run("a detach that fails quietly is never reported as done", func(t *testing.T) {
+	t.Run("a failed detach is reported, and works when tried again", func(t *testing.T) {
 		api, c, id := attached(t)
 		api.FailDetach = 1
 		wantCode(t, unpublish(deadline(t), c, id, nodeA), codes.Aborted)
-		// The API has forgotten the server, so nothing can be assumed.
+		if err := unpublish(deadline(t), c, id, nodeA); err != nil {
+			t.Fatal(err)
+		}
+		if v := api.Volume(id); v.Status != manageit.VolumeAvailable {
+			t.Fatal(v.Status)
+		}
+	})
+
+	t.Run("a volume in use on no named server is never reported as detached", func(t *testing.T) {
+		api, c, id := attached(t)
+		api.Lock()
+		api.Volumes[0].Server = nil
+		api.Unlock()
 		wantCode(t, unpublish(deadline(t), c, id, nodeA), codes.Aborted)
 		_, err := publish(deadline(t), c, id, nodeA)
 		wantCode(t, err, codes.Aborted)
@@ -261,20 +274,49 @@ func TestUnpublish(t *testing.T) {
 		wantCode(t, err, codes.FailedPrecondition)
 	})
 
+	t.Run("a refused detach is not repeated", func(t *testing.T) {
+		api, c, id := attached(t)
+		api.Faults = []*fakeapi.Fault{{Match: "POST /detach", Status: 409, Times: 1000}}
+		wantCode(t, unpublish(deadline(t), c, id, nodeA), codes.Aborted)
+		if n := api.Count("POST", "/detach"); n != 1 {
+			t.Fatalf("asked %d times", n)
+		}
+	})
+
+	t.Run("the node's system UUID changed while attached", func(t *testing.T) {
+		api, c, id := attached(t)
+		api.Lock()
+		api.Servers[0].SystemUUID = "dddddddd-0000-0000-0000-000000000004"
+		api.Unlock()
+		c.cloud = newCloud(t, api)
+		wantCode(t, unpublish(deadline(t), c, id, nodeA), codes.NotFound)
+		if n := api.Count("POST", "/detach"); n != 0 {
+			t.Fatal("detached without knowing the node")
+		}
+	})
+
 	t.Run("while the attach is still running", func(t *testing.T) {
 		api, c := newController(t)
-		api.SettleAfter = 20
 		v := makeVolume(t, c, "pvc-1")
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Millisecond)
-		defer cancel()
-		if _, err := publish(ctx, c, v.VolumeId, nodeA); err == nil {
-			t.Fatal("the attach should still be running")
+		// Settles only after several more reads, however long they take.
+		api.Lock()
+		api.SettleAfter = 6
+		api.Unlock()
+		if _, err := c.cloud.API.Volumes.Attach(deadline(t), fakeapi.Project, v.VolumeId, "srvA"); err != nil {
+			t.Fatal(err)
 		}
-		if got := api.Volume(v.VolumeId).Status; got != manageit.VolumeAttaching {
-			t.Skip("the attach did not stay pending: ", got)
+		early, inUse := false, false
+		api.VolumeChanged = func(got manageit.Volume) {
+			if got.Status == manageit.VolumeInUse {
+				inUse = true
+				early = slices.ContainsFunc(api.Log, func(line string) bool { return strings.HasSuffix(line, "/detach") })
+			}
 		}
 		if err := unpublish(deadline(t), c, v.VolumeId, nodeA); err != nil {
 			t.Fatal(err)
+		}
+		if !inUse || early {
+			t.Fatal("detached in the middle of the attach")
 		}
 		if got := api.Volume(v.VolumeId); got.Status != manageit.VolumeAvailable || got.Server != nil {
 			t.Fatal(got.Status, got.Server)
@@ -326,5 +368,39 @@ func TestWaitsShareRequests(t *testing.T) {
 	wg.Wait()
 	if n := api.Count("GET", "/volumes") - before; n > 40 {
 		t.Fatalf("%d list requests to detach %d volumes", n, len(ids))
+	}
+}
+
+func TestNoCredit(t *testing.T) {
+	api, c := newController(t)
+	api.Faults = []*fakeapi.Fault{{Match: "POST /volumes", Status: 402}}
+	_, err := c.CreateVolume(deadline(t), createRequest("pvc-1"))
+	// A final answer: nothing was created.
+	wantCode(t, err, codes.FailedPrecondition)
+	if n := api.Count("POST", "/volumes"); n != 1 || volumeCount(api) != 0 {
+		t.Fatal(n, volumeCount(api))
+	}
+}
+
+func TestSnapshotsArePolledSlowly(t *testing.T) {
+	api, c := newController(t)
+	c.cloud.Poll = 3 * time.Second
+	if got := c.snapshotPoll(); got < 15*time.Second || got > 30*time.Second {
+		t.Fatal(got)
+	}
+
+	// And the wait goes by it.
+	c.cloud.Poll = time.Millisecond
+	v := makeVolume(t, c, "pvc-1")
+	c.cloud.Poll = 20 * time.Millisecond
+	api.Lock()
+	api.SettleAfter = 4
+	api.Unlock()
+	start := time.Now()
+	if _, err := c.CreateSnapshot(deadline(t), &spec.CreateSnapshotRequest{Name: "snap-1", SourceVolumeId: v.VolumeId}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 3*c.snapshotPoll() {
+		t.Fatal("polled faster than asked:", took)
 	}
 }

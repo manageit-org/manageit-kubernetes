@@ -128,7 +128,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: cloud-controller-manager
-          image: "{{ .Values.images.ccm.repository }}:{{ .Values.images.ccm.tag | default .Chart.AppVersion }}"
+          image: "{{ required "images.ccm.repository is required" .Values.images.ccm.repository }}:{{ .Values.images.ccm.tag | default .Chart.AppVersion }}"
           args:
             - --cloud-provider=manageit
             - --cluster-name={{ .Values.clusterName }}

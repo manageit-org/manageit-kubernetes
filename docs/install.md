@@ -4,13 +4,16 @@
 
 - Servers on ManageIT Cloud as nodes, all in one project. Put them on a private
   network: it is needed for internal load balancers.
-- Kubernetes 1.29 or later.
+- Kubernetes 1.30 or later.
 - A project ID and an API token, created under your profile in the console.
 
 The driver finds its machine by the system UUID
 (`/sys/class/dmi/id/product_uuid`), which the API reports as the server's
 `system_uuid`. Volumes are found on the node by their `serial`. Both fields
 must be present in the API's answers.
+The controller manager also needs a load balancer's `vip_subnet`; without it
+every Service with a subnet or network annotation is refused. A failed detach
+can only be retried if the API keeps the volume's server.
 
 ## The token
 
@@ -87,7 +90,7 @@ To avoid that, make the Secret yourself (see
 
 Without Helm: create the Secret, then apply
 `deploy/manifests/manageit.yaml`, or `manageit-with-snapshots.yaml` if the
-snapshot CRDs are installed. Edit the image names in it first.
+snapshot CRDs are installed. Replace `REGISTRY` in the image names first.
 
 `clusterName` goes into the names of load balancers. Give every cluster in a
 project its own.
@@ -127,7 +130,8 @@ Where its own address goes:
 - **Public, default.** On the nodes' private subnet if a router with an external
   gateway connects it, otherwise on the shared network. A public address is
   added in both cases.
-- **Internal.** On the nodes' private subnet, with no public address.
+- **Internal.** On the nodes' private subnet, with no public address. Traffic
+  from inside the cluster goes through the load balancer too (`ipMode: Proxy`).
 
 | Annotation (`service.beta.kubernetes.io/...`) | Meaning |
 | --- | --- |
@@ -138,8 +142,13 @@ Where its own address goes:
 | `manageit-proxy-protocol` | `true` or `v1` for PROXY protocol 1, `v2` for 2, on TCP ports. The application must expect it. |
 | `manageit-algorithm` | `round-robin` (default), `least-connections`, `source-ip`. `sessionAffinity: ClientIP` also selects `source-ip`. |
 
-Changing `manageit-internal-only` or the subnet replaces the load balancer, and
-its address changes.
+`manageit-internal-only` and the subnet cannot be changed on a load balancer
+that exists: the change is refused with an event. Delete and recreate the
+Service; its address changes.
+
+The controller replaces a load balancer itself only if it never came up: its
+address was never given to the Service, and it is less than an hour old. One
+that has served is never deleted while its Service exists.
 
 What is not supported, and is refused with an event rather than ignored:
 
@@ -151,10 +160,20 @@ What is not supported, and is refused with an event rather than ignored:
 The application sees the load balancer's address, not the client's, unless you
 turn on the PROXY protocol.
 
-With `externalTrafficPolicy: Local` the health check is a TCP connection to the
-node port, not the Service's `healthCheckNodePort`. A node without an endpoint
-does not accept that connection and is taken out. Test this with your proxy mode before
-relying on it.
+### externalTrafficPolicy: Local
+
+Prefer `externalTrafficPolicy: Cluster` (the default) with the PROXY protocol if
+the application needs the client's address.
+
+With `Local`, the health check is a TCP connection to the node port: the API
+cannot probe the Service's `healthCheckNodePort`. A node is therefore not
+drained early. When its last pod exits, connections sent to it can fail for
+about 10 to 20 seconds, until the checks take it out. A `preStop` hook does not
+help, as the node keeps passing the check until the pod is no longer an
+endpoint, and then fails at once.
+
+If two load balancers claim one Service and the spare one already has its
+address, neither is deleted: delete the spare in the console.
 
 Load balancers, listeners and pools you make yourself are left alone. Do not
 rename the load balancer the controller made or its listeners and pools: their
@@ -171,6 +190,8 @@ The chart creates the default StorageClass `manageit-ssd`
 
 Things to know:
 
+- Volumes must be virtio disks, which is what the platform attaches: a disk
+  that tells no serial is not used.
 - A volume is on one node at a time: `ReadWriteOnce` and `ReadWriteOncePod`.
 - Sizes are whole GB, up to 1024. A volume only grows; this works while it is in
   use.

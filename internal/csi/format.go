@@ -16,12 +16,12 @@ const blankProbe = 1 << 20
 // backupSuperblock is where ext4 keeps the first copy of its superblock.
 const backupSuperblock = 128 << 20
 
-// hasSerial reports whether the disk tells this serial. Only virtio disks tell
-// one; any other disk passes.
+// hasSerial reports whether the disk tells this serial. A disk that tells none
+// does not.
 func hasSerial(sysBlock, device, serial string) (bool, error) {
 	told, err := os.ReadFile(filepath.Join(sysBlock, filepath.Base(device), "serial"))
 	if os.IsNotExist(err) {
-		return true, nil
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("reading the serial of %s: %w", device, err)
@@ -50,7 +50,7 @@ func (c formatCheck) verify(device string) error {
 	case err != nil:
 		return fmt.Errorf("refusing to format %s: %w", device, err)
 	case !matches:
-		return fmt.Errorf("refusing to format %s: its serial is not the volume's", device)
+		return fmt.Errorf("refusing to format %s: it does not tell the volume's serial", device)
 	}
 
 	f, err := os.Open(device)

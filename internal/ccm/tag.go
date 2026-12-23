@@ -17,21 +17,18 @@ func Name(cluster string, service *v1.Service) string {
 	return name
 }
 
-// tag is the ownership mark kept in a load balancer's description, with the
-// choices that cannot be read back from the API.
+// tag is the ownership mark kept in a load balancer's description, with what
+// the API does not otherwise remember.
 type tag struct {
 	internal bool
-	// subnet is the VIP's subnet, empty for the shared network.
-	subnet string
+	// served is set before the address is first given to the Service. Such a
+	// load balancer is never deleted while the Service exists.
+	served bool
 }
 
 func describe(cluster string, service *v1.Service, t tag) string {
-	subnet := t.subnet
-	if subnet == "" {
-		subnet = "-"
-	}
-	text := fmt.Sprintf("Kubernetes uid=%s cluster=%s internal=%t subnet=%s service=%s/%s",
-		service.UID, cluster, t.internal, subnet, service.Namespace, service.Name)
+	text := fmt.Sprintf("Kubernetes uid=%s cluster=%s internal=%t served=%t service=%s/%s",
+		service.UID, cluster, t.internal, t.served, service.Namespace, service.Name)
 	if len(text) > 500 {
 		text = text[:500]
 	}
@@ -53,15 +50,12 @@ func tagged(description, cluster string, service *v1.Service) bool {
 	return f["uid"] == string(service.UID) && f["cluster"] == cluster
 }
 
-// readTag returns the recorded choices, if the description still has them.
+// readTag returns the mark, if the description still has it.
 func readTag(description string) (tag, bool) {
 	f := fields(description)
-	internal, subnet := f["internal"], f["subnet"]
-	if (internal != "true" && internal != "false") || subnet == "" {
+	internal, served := f["internal"], f["served"]
+	if (internal != "true" && internal != "false") || (served != "true" && served != "false") {
 		return tag{}, false
 	}
-	if subnet == "-" {
-		subnet = ""
-	}
-	return tag{internal: internal == "true", subnet: subnet}, true
+	return tag{internal: internal == "true", served: served == "true"}, true
 }

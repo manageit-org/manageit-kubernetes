@@ -3,6 +3,7 @@ package csi
 import (
 	"cmp"
 	"context"
+	spec "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"os"
@@ -29,7 +30,6 @@ func link(t *testing.T, root, name, device string) {
 }
 
 func TestFindDevice(t *testing.T) {
-	uuid := serial + "c41-112233445566"
 	tests := []struct {
 		name   string
 		links  map[string]string
@@ -39,8 +39,8 @@ func TestFindDevice(t *testing.T) {
 		{name: "nothing", fails: true},
 		{name: "virtio", links: map[string]string{"virtio-" + serial: "vdb"}, device: "vdb"},
 		{name: "another virtio disk", links: map[string]string{"virtio-ffffffff-ffff-ffff-f": "vdb"}, fails: true},
-		{name: "scsi", links: map[string]string{"scsi-0QEMU_QEMU_HARDDISK_" + uuid: "sdb", "scsi-0QEMU_QEMU_HARDDISK_" + uuid + "-part1": "sdb1"}, device: "sdb"},
-		{name: "two names of one disk", links: map[string]string{"scsi-0QEMU_QEMU_HARDDISK_" + uuid: "sdb", "scsi-SQEMU_QEMU_HARDDISK_" + serial: "sdc"}, fails: true},
+		// A SCSI disk tells no serial to check the link against.
+		{name: "scsi", links: map[string]string{"scsi-0QEMU_QEMU_HARDDISK_" + serial + "c41-112233445566": "sdb"}, fails: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,5 +135,44 @@ func TestStaleLink(t *testing.T) {
 	device, err := node.device(context.Background(), serial)
 	if status.Code(err) != codes.Unavailable {
 		t.Fatal(device, err)
+	}
+}
+
+// Without a serial to compare, a link proves nothing.
+func TestDiskWithoutSerial(t *testing.T) {
+	root := t.TempDir()
+	link(t, root, "virtio-"+serial, "vdb")
+	node := &Node{opts: NodeOptions{DevRoot: root, SysBlock: t.TempDir(), DeviceWait: 300 * time.Millisecond}}
+	if device, err := node.device(context.Background(), serial); status.Code(err) != codes.Unavailable {
+		t.Fatal(device, err)
+	}
+	disk := filepath.Join(root, "vdb")
+	if err := os.Truncate(disk, 4<<20); err != nil {
+		t.Fatal(err)
+	}
+	check := formatCheck{Allowed: true, Serial: serial, SysBlock: t.TempDir()}
+	if err := check.verify(disk); err == nil || !strings.Contains(err.Error(), "serial") {
+		t.Fatal("would format it")
+	}
+}
+
+func TestStagingHoldsAnotherDisk(t *testing.T) {
+	root, sys := t.TempDir(), t.TempDir()
+	link(t, root, "virtio-"+serial, "vdb")
+	writeSerial(t, sys, "vdb", serial)
+	host := newFakeHost()
+	staging := filepath.Join(t.TempDir(), "staging")
+	host.mounts[staging] = fakeMount{device: filepath.Join(root, "vdc")}
+	node, err := NewNode(NodeOptions{ID: nodeA, Host: host, DevRoot: root, SysBlock: sys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = node.NodeStageVolume(context.Background(), &spec.NodeStageVolumeRequest{
+		VolumeId: "v", StagingTargetPath: staging, VolumeCapability: mountCapability(),
+		PublishContext: map[string]string{keySerial: serial},
+	})
+	wantCode(t, err, codes.FailedPrecondition)
+	if len(host.formats) != 0 {
+		t.Fatal("formatted", host.formats)
 	}
 }
