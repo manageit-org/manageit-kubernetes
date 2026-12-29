@@ -2,10 +2,7 @@ GO ?= go
 HELM ?= helm
 VERSION ?= 0.1.0
 CHART := deploy/helm/manageit-kubernetes
-CLIENT ?= ../manageit-cloud-go
-# The plain manifests name no registry: whoever applies them puts theirs.
-RENDER := $(HELM) template manageit $(CHART) --namespace kube-system --set existingSecret=manageit \
-	--set images.ccm.repository=REGISTRY/manageit-cloud-controller-manager --set images.csi.repository=REGISTRY/manageit-csi
+RENDER := $(HELM) template manageit $(CHART) --namespace kube-system --set existingSecret=manageit
 
 .PHONY: build test lint manifests images host-test
 
@@ -23,19 +20,21 @@ lint:
 
 # The plain manifests are rendered from the chart. Edit the chart, not them.
 manifests:
-	$(HELM) lint $(CHART) --set existingSecret=manageit --set images.ccm.repository=r --set images.csi.repository=r
+	$(HELM) lint $(CHART) --set existingSecret=manageit
 	$(RENDER) > deploy/manifests/manageit.yaml
 	$(RENDER) --set snapshots.enabled=true > deploy/manifests/manageit-with-snapshots.yaml
 
-# Builds only; add --push and registry tags yourself to publish. Building both
-# platforms at once needs a buildx "docker-container" builder or containerd.
+# Builds only; OUTPUT=--push publishes to IMAGES. Building both platforms at once
+# needs a buildx "docker-container" builder or containerd.
 PLATFORMS ?= linux/amd64,linux/arm64
+IMAGES ?= manageit-org
+OUTPUT ?=
 images:
-	docker buildx build --platform $(PLATFORMS) --build-context cloudgo=$(CLIENT) --build-arg VERSION=$(VERSION) -f build/Dockerfile.ccm -t manageit-cloud-controller-manager:$(VERSION) .
-	docker buildx build --platform $(PLATFORMS) --build-context cloudgo=$(CLIENT) --build-arg VERSION=$(VERSION) -f build/Dockerfile.csi -t manageit-csi:$(VERSION) .
+	docker buildx build --platform $(PLATFORMS) --build-arg VERSION=$(VERSION) -f build/Dockerfile.ccm -t $(IMAGES)/manageit-cloud-controller-manager:$(VERSION) $(OUTPUT) .
+	docker buildx build --platform $(PLATFORMS) --build-arg VERSION=$(VERSION) -f build/Dockerfile.csi -t $(IMAGES)/manageit-csi:$(VERSION) $(OUTPUT) .
 
 # Formats and mounts loop devices in a throwaway privileged container.
 host-test:
-	docker build --build-context cloudgo=$(CLIENT) -f build/Dockerfile.csi -t manageit-csi:test .
+	docker build -f build/Dockerfile.csi -t manageit-csi:test .
 	GOOS=linux $(GO) test -c -o bin/csi.test ./internal/csi
 	docker run --rm --privileged --network none -e MANAGEIT_HOST_TEST=1 -v "$(CURDIR)/bin/csi.test:/csi.test:ro" --entrypoint /csi.test manageit-csi:test -test.run TestHost -test.v

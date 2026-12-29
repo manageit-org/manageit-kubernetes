@@ -22,17 +22,13 @@ See [docs/install.md](docs/install.md). In short, with kubelets started with
 ```sh
 helm install manageit deploy/helm/manageit-kubernetes --namespace kube-system \
   --set token="$MANAGEIT_TOKEN" --set projectId="$MANAGEIT_PROJECT" \
-  --set clusterName=my-cluster \
-  --set images.ccm.repository=registry.example.com/manageit-cloud-controller-manager \
-  --set images.csi.repository=registry.example.com/manageit-csi
+  --set clusterName=my-cluster
 ```
 
-No images are published from this repository. Build them and push them to a
-registry of your own (`make images`) and name it as above.
+New load balancers cannot be ordered yet: the API refuses them for now, so a
+Service of type `LoadBalancer` stays pending. Volumes and nodes work.
 
 ## Development
-
-The API client is a sibling checkout, `../manageit-cloud-go`.
 
 ```sh
 make test       # unit tests, the CSI conformance suite, race detector

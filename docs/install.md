@@ -65,24 +65,20 @@ the Node object and let it register again.
 
 ## 2. Install
 
-Build the images and push them to your registry:
-
-```sh
-make images PLATFORMS=linux/amd64     # one platform, into the local Docker
-docker tag manageit-csi:0.1.0 registry.example.com/manageit-csi:0.1.0
-docker push registry.example.com/manageit-csi:0.1.0
-# and the same for manageit-cloud-controller-manager
-```
-
-With Helm:
+From a copy of this repository, with Helm:
 
 ```sh
 helm install manageit deploy/helm/manageit-kubernetes --namespace kube-system \
   --set token="$MANAGEIT_TOKEN" --set projectId="$MANAGEIT_PROJECT" \
-  --set clusterName=my-cluster \
-  --set images.ccm.repository=registry.example.com/manageit-cloud-controller-manager \
-  --set images.csi.repository=registry.example.com/manageit-csi
+  --set clusterName=my-cluster
 ```
+
+The two images come from `ghcr.io/manageit-org`. To use your own registry, copy
+them there, or build them with `make images`, and set
+`images.ccm.repository` and `images.csi.repository`.
+
+New load balancers cannot be ordered yet: the API refuses them for now, so a
+Service of type `LoadBalancer` stays pending.
 
 The storage driver's helper images come from `registry.k8s.io`, which answers
 servers in Iran with 403. Name a registry that carries them, in a values file:
@@ -105,7 +101,7 @@ To avoid that, make the Secret yourself (see
 
 Without Helm: create the Secret, then apply
 `deploy/manifests/manageit.yaml`, or `manageit-with-snapshots.yaml` if the
-snapshot CRDs are installed. Replace `REGISTRY` in the image names first.
+snapshot CRDs are installed.
 
 `clusterName` goes into the names of load balancers. Give every cluster in a
 project its own.

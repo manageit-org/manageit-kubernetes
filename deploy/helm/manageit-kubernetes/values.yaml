@@ -12,12 +12,12 @@ clusterName: kubernetes
 
 imagePullSecrets: []
 images:
-  # No images are published: build them, push them to your registry and name it.
+  # An empty tag takes the chart's version.
   ccm:
-    repository: ""
+    repository: ghcr.io/manageit-org/manageit-cloud-controller-manager
     tag: ""
   csi:
-    repository: ""
+    repository: ghcr.io/manageit-org/manageit-csi
     tag: ""
   provisioner: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1
   attacher: registry.k8s.io/sig-storage/csi-attacher:v4.13.1

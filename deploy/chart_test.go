@@ -18,14 +18,14 @@ func TestImageRepositoriesAreRequired(t *testing.T) {
 		return string(out), err
 	}
 	for _, missing := range []struct{ set, name string }{
-		{",images.csi.repository=r/csi", "images.ccm.repository"},
-		{",images.ccm.repository=r/ccm", "images.csi.repository"},
+		{",images.ccm.repository=", "images.ccm.repository"},
+		{",images.csi.repository=", "images.csi.repository"},
 	} {
 		if out, err := render(missing.set); err == nil || !strings.Contains(out, missing.name) {
 			t.Error("rendered without "+missing.name+":", err)
 		}
 	}
-	if out, err := render(",images.ccm.repository=r/ccm,images.csi.repository=r/csi"); err != nil {
+	if out, err := render(""); err != nil {
 		t.Fatal(out)
 	}
 }

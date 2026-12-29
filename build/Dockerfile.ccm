@@ -1,11 +1,10 @@
 # Build from the repository root:
-#   docker build -f build/Dockerfile.ccm --build-context cloudgo=../manageit-cloud-go .
+#   docker build -f build/Dockerfile.ccm .
 FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
 WORKDIR /src/manageit-kubernetes
-COPY --from=cloudgo . /src/manageit-cloud-go
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .

@@ -5,7 +5,7 @@ go 1.27.0
 require (
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/kubernetes-csi/csi-test/v5 v5.6.0
-	github.com/manageit-org/manageit-cloud-go v0.0.0
+	github.com/manageit-org/manageit-cloud-go v0.1.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/time v0.16.0
 	google.golang.org/grpc v1.86.0
@@ -116,5 +116,3 @@ require (
 	sigs.k8s.io/structured-merge-diff/v7 v7.0.1 // indirect
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
-
-replace github.com/manageit-org/manageit-cloud-go => ../manageit-cloud-go

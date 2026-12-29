@@ -13,22 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: manageit-kubernetes
-      # go.mod replaces the client with this sibling directory.
-      - uses: actions/checkout@v4
-        with:
-          repository: manageit-org/manageit-cloud-go
-          path: manageit-cloud-go
       - uses: actions/setup-go@v5
         with:
-          go-version-file: manageit-kubernetes/go.mod
-          cache-dependency-path: manageit-kubernetes/go.sum
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
       - run: make lint test
-        working-directory: manageit-kubernetes
       - name: Manifests match the chart
         run: make manifests && git diff --exit-code deploy/manifests
-        working-directory: manageit-kubernetes
       - name: Format and mount real loop devices
         run: make host-test
-        working-directory: manageit-kubernetes
