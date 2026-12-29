@@ -19,10 +19,11 @@ lint:
 	GOOS=linux $(GO) vet ./...
 
 # The plain manifests are rendered from the chart. Edit the chart, not them.
+# Helm versions differ in the blank lines they leave, so those go.
 manifests:
 	$(HELM) lint $(CHART) --set existingSecret=manageit
-	$(RENDER) > deploy/manifests/manageit.yaml
-	$(RENDER) --set snapshots.enabled=true > deploy/manifests/manageit-with-snapshots.yaml
+	$(RENDER) | sed '/^$$/d' > deploy/manifests/manageit.yaml
+	$(RENDER) --set snapshots.enabled=true | sed '/^$$/d' > deploy/manifests/manageit-with-snapshots.yaml
 
 # Builds only; OUTPUT=--push publishes to IMAGES. Building both platforms at once
 # needs a buildx "docker-container" builder or containerd.
